@@ -40,19 +40,11 @@ mobile app yet). Specifically, this build:
   read model — simpler and equally correct for a local-dev service where synchronous latency isn't
   a real concern, at the cost of the spec's own <300ms p99 NFR target (not measured or targeted
   here).
-- **Applies one flat, configurable tax rate** (`PRICING_DEFAULT_TAX_RATE_PERCENT`, default `5.0`)
-  to every line item, not a real per-product HSN/GST rate — no `hsnCode`/`gstRatePercent` data
-  exists anywhere in this platform (confirmed by reading `services/catalog/src/domain/models.py`
-  directly), and sourcing it would mean the Catalog Service schema change + new `CatalogUpdated`
-  publisher this build deliberately doesn't include.
-- **Has no CGST/SGST-vs-IGST split.** The mobile client's `Quote` model only carries one
-  `taxAmount`/`taxRate` pair — the split only changes how the *same* total tax is divided for GST
-  invoice reporting (out of scope — see MA-38, Invoice Generation), not the total itself, so
-  `deliveryState` is validated as present (per MA-122 FR-1's contract — a request without one is
-  rejected the same way it would be against the full implementation) but not otherwise used in the
-  tax calculation.
+- **Reads tax data synchronously from Catalog.** Since MA-158 (MA-38), each line is taxed at the
+  product's own Catalog `taxRate` with its `hsnCode` (fields added by MA-156), read from the same
+  `GET /products/{id}` call that supplies the price — not from a `CatalogUpdated` read model.
 - **Applies one flat delivery fee** (`PRICING_DELIVERY_FEE`, default `₹20`) per quote, not a real
-  fee schedule.
+  fee schedule. The fee is GST-inclusive (MA-158 FR-4).
 - **Has no Offers system.** `GET /offers` and `POST /offers/validate` aren't implemented; an
   `offerCode` in the request is accepted (for contract parity) but never applied —
   `discountAmount`/`appliedOfferId` are always `null` in the response, which the mobile client
@@ -77,8 +69,23 @@ required — unlike catalog/user/inventory, this service has no secrets to sourc
 |---|---|---|
 | `PRICING_CATALOG_BASE_URL` | `http://localhost:8003` | Where `GET /products/{id}` is called. |
 | `PRICING_CATALOG_TIMEOUT_SECONDS` | `5.0` | Per-attempt timeout for that call. |
-| `PRICING_DEFAULT_TAX_RATE_PERCENT` | `5.0` | Flat placeholder rate — confirm a real value with the business/finance owner before this is ever more than a local-dev placeholder. |
-| `PRICING_DELIVERY_FEE` | `20.0` | Flat placeholder delivery fee. |
+| `PRICING_SELLER_STATE` | `Karnataka` | Milkful's registered GST state; decides CGST+SGST vs IGST. Must equal Invoice's `INVOICE_SELLER_STATE`. Local placeholder — Finance supplies the real value. |
+| `PRICING_REQUIRE_TAX_DATA` | `false` | `true` in every non-local environment: a product without a usable `hsnCode`/`taxRate` fails the quote with 422 `PRODUCT_TAX_DATA_MISSING`. |
+| `PRICING_DEFAULT_TAX_RATE_PERCENT` | `5.0` | Fallback rate for unclassified products, used only while `PRICING_REQUIRE_TAX_DATA=false`. |
+| `PRICING_DELIVERY_FEE` | `20.0` | Flat delivery fee the customer pays, GST included. |
+| `PRICING_DELIVERY_FEE_SAC` | `996813` | SAC code on the delivery-fee line. Placeholder pending Finance. |
+| `PRICING_DELIVERY_FEE_TAX_RATE_PERCENT` | `18.0` | GST rate inside the delivery fee. Placeholder pending Finance. |
+
+## Tax model (MA-158)
+
+- Catalog `price` is the **pre-tax** unit price; GST is added on top per line.
+- `deliveryState` equal to `PRICING_SELLER_STATE` (case/space-insensitive) → `INTRA_STATE` (CGST =
+  SGST = half, odd paisa to SGST); otherwise `INTER_STATE` (IGST).
+- All maths is integer paise with ROUND_HALF_UP (`src/domain/tax.py`). The original float fields
+  (`basePrice`, `taxAmount`, `deliveryFee`, `netPayable`) are derived from the paise lines;
+  `taxRate` is now the cart's **effective** rate, not a constant.
+- The response adds `netPayablePaise`, `supplyType`, `placeOfSupplyState`, `lines[]` and
+  `deliveryFeeLine` (MA-158 FR-6); Order Service snapshots them for invoicing (MA-159).
 | `PRICING_CORS_ALLOW_ALL` | unset | Local-dev only, matches catalog/inventory's own toggle. |
 
 ## Local development

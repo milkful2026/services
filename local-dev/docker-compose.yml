@@ -408,6 +408,9 @@ services:
     environment:
       PRICING_CATALOG_BASE_URL: http://catalog:8003
       PRICING_CORS_ALLOW_ALL: "true"
+      # MA-158 — GST: intra-state (CGST+SGST) when the delivery address is in
+      # this state; must match invoice's INVOICE_SELLER_STATE. Local placeholder.
+      PRICING_SELLER_STATE: Karnataka
 
 volumes:
   milkful-postgres-data:
