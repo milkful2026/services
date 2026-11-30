@@ -11,6 +11,8 @@ from sqlalchemy.pool import StaticPool
 
 from adapters.stock_repository import (
     create_schema as create_stock_schema,
+)
+from adapters.stock_repository import (
     reservations_table,
     stock_batches_table,
     stock_table,
@@ -32,6 +34,12 @@ def _env(monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    # main.py loads a bootstrapped local-dev .env.local into os.environ on
+    # import (tests/unit/test_main.py imports it), which sets
+    # AWS_ENDPOINT_URL to the live local moto server — every later boto3
+    # client then bypasses mock_aws and shares that server's queues, so
+    # SQS tests read each other's messages. Always use in-process moto.
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     yield
 
 

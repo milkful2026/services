@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     # Must equal Cart's wallet_minimum_balance (₹500), in paise.
     subscription_min_balance_paise: int = 50_000
 
+    # --- MA-37: inventory stock reservation, behind an Unleash flag ---
+    inventory_internal_base_url: str = "http://localhost:8000"
+    # Unleash (https://www.getunleash.io). Empty URL = no Unleash: every
+    # flag uses its default below. The token is a server-side (client)
+    # API token for the environment this service runs in.
+    unleash_url: str = ""
+    unleash_api_token: str = ""
+    unleash_app_name: str = "order"
+    # The `ma-37-inventory-integration` flag's value when Unleash isn't
+    # configured, is unreachable, or doesn't know the flag. Off = no
+    # Inventory calls (the pre-MA-37 behaviour).
+    inventory_integration_default: bool = False
+
     # --- MA-143: reconciliation sweep (FR-7) ---
     sweep_enabled: bool = True
     sweep_interval_seconds: float = 300

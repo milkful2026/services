@@ -7,3 +7,5 @@ pydantic
 pydantic-settings
 PyJWT
 requests
+# MA-37 feature flags (shared/adapters/feature_flags.py). v7 API.
+UnleashClient>=7,<8

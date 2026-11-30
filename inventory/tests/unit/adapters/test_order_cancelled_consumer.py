@@ -47,6 +47,55 @@ def test_poll_once_releases_the_order(order_cancelled_queue, consumer, stock_ser
     assert stock_service.released == ["order-1"]
 
 
+# --- MA-37 Step 0: the shapes Order Service's real event actually arrives in ---
+
+
+def _send_body(queue, body) -> None:
+    queue["client"].send_message(QueueUrl=queue["queue_url"], MessageBody=json.dumps(body))
+
+
+def test_releases_an_unwrapped_detail_as_local_dev_delivers_it(
+    order_cancelled_queue, consumer, stock_service
+):
+    # bootstrap.py wires this rule with unwrap_detail=True, so the body is
+    # Order's OrderCancelled detail itself — orderId at the top level.
+    _send_body(
+        order_cancelled_queue,
+        {
+            "eventId": "evt-1",
+            "orderId": "ord_123",
+            "userId": "user-1",
+            "correlationId": "corr-1",
+            "source": "CHECKOUT",
+            "amountPaise": 8400,
+            "deliveryDate": "2026-12-02",
+            "cancelledBy": "CUSTOMER",
+            "refundState": "PENDING",
+        },
+    )
+
+    assert consumer.poll_once(wait_time_seconds=0) == 1
+    assert stock_service.released == ["ord_123"]
+    assert consumer.poll_once(wait_time_seconds=0) == 0, "processed message is deleted"
+
+
+def test_releases_a_full_eventbridge_envelope(order_cancelled_queue, consumer, stock_service):
+    _send_body(
+        order_cancelled_queue,
+        {
+            "version": "0",
+            "id": "eb-1",
+            "detail-type": "OrderCancelled",
+            "source": "order",
+            "detail": {"orderId": "ord_456", "correlationId": "corr-2"},
+        },
+    )
+
+    consumer.poll_once(wait_time_seconds=0)
+
+    assert stock_service.released == ["ord_456"]
+
+
 def test_poll_once_deletes_message_after_processing(order_cancelled_queue, consumer):
     _send_order_cancelled(order_cancelled_queue)
     consumer.poll_once(wait_time_seconds=0)

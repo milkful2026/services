@@ -64,13 +64,87 @@ def test_get_stock_with_next_batch_in_stock_has_no_next_batch(repo, stock_engine
 
 
 def test_get_stock_with_next_batch_available_from_when_out_of_stock(repo, stock_engine):
-    seed_stock(stock_engine, "p1", on_hand=0, reserved=0)
-    seed_batch(stock_engine, "p1", quantity=5, available_from=date(2026, 9, 1))
+    # A scheduled batch is part of on_hand from receipt (receive_stock adds
+    # it), but it isn't sellable until its availableFrom date.
+    arrives = _today() + timedelta(days=3)
+    seed_stock(stock_engine, "p1", on_hand=5, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=5, available_from=arrives)
 
     stock, next_batch = repo.get_stock_with_next_batch("p1")
 
     assert stock.available == 0
-    assert next_batch.available_from == date(2026, 9, 1)
+    assert next_batch.available_from == arrives
+
+
+# --- MA-37 Step 0: expired / not-yet-available batches aren't sellable -----
+
+
+def _today() -> date:
+    from adapters.stock_repository import _today as repository_today
+
+    return repository_today()
+
+
+def test_expired_batch_is_not_available(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=4, expiry_date=_today() - timedelta(days=1))
+    seed_batch(stock_engine, "p1", quantity=6, expiry_date=_today() + timedelta(days=2))
+
+    stock, _ = repo.get_stock_with_next_batch("p1")
+
+    assert stock.on_hand == 10, "expired units stay on hand until Ops writes them off"
+    assert stock.available == 6
+
+
+def test_batch_expiring_today_is_still_sellable(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=3, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=3, expiry_date=_today())
+
+    assert repo.get_stock_with_next_batch("p1")[0].available == 3
+
+
+def test_reserve_rejects_quantity_only_covered_by_expired_stock(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=8, expiry_date=_today() - timedelta(days=1))
+    seed_batch(stock_engine, "p1", quantity=2, expiry_date=_today() + timedelta(days=2))
+
+    with pytest.raises(InsufficientStockError) as exc_info:
+        repo.reserve("p1", "order-1", 3, ttl_seconds=900)
+
+    assert exc_info.value.details["available"] == 2
+    repo.reserve("p1", "order-2", 2, ttl_seconds=900)  # the sellable 2 still reserve
+
+
+def test_reserve_rejects_quantity_only_covered_by_a_future_batch(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=5, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=5, available_from=_today() + timedelta(days=1))
+
+    with pytest.raises(InsufficientStockError):
+        repo.reserve("p1", "order-1", 1, ttl_seconds=900)
+
+
+def test_batch_available_from_today_is_sellable(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=5, reserved=0)
+    seed_batch(stock_engine, "p1", quantity=5, available_from=_today())
+
+    stock, next_batch = repo.get_stock_with_next_batch("p1")
+
+    assert stock.available == 5
+    assert next_batch is None
+
+
+def test_list_stock_excludes_unsellable_units(repo, stock_engine):
+    seed_stock(stock_engine, "fresh", on_hand=5)
+    seed_batch(stock_engine, "fresh", quantity=5, expiry_date=_today() + timedelta(days=2))
+    seed_stock(stock_engine, "stale", on_hand=5)
+    seed_batch(stock_engine, "stale", quantity=5, expiry_date=_today() - timedelta(days=1))
+
+    page = repo.list_stock(None, 1, 50)
+
+    by_id = {s.product_id: s for s in page.items}
+    assert by_id["fresh"].available == 5
+    assert by_id["stale"].available == 0
+    assert by_id["stale"].stock_state == StockState.OUT_OF_STOCK
 
 
 # --- FR-2: reserve ---------------------------------------------------------
@@ -137,15 +211,16 @@ def test_commit_decrements_on_hand_and_clears_reserved(repo, stock_engine):
 
 def test_commit_consumes_batches_fifo_by_expiry(repo, stock_engine):
     seed_stock(stock_engine, "p1", on_hand=10, reserved=0)
-    near = seed_batch(stock_engine, "p1", quantity=5, expiry_date=date(2026, 9, 1))
-    far = seed_batch(stock_engine, "p1", quantity=5, expiry_date=date(2026, 12, 1))
+    near = seed_batch(stock_engine, "p1", quantity=5, expiry_date=_today() + timedelta(days=1))
+    far = seed_batch(stock_engine, "p1", quantity=5, expiry_date=_today() + timedelta(days=5))
     repo.reserve("p1", "order-1", 7, ttl_seconds=900)
 
     repo.commit_reservation("p1", "order-1")  # returns (reservation, changed), ignored here
 
     with stock_engine.connect() as conn:
-        from adapters.stock_repository import stock_batches_table
         from sqlalchemy import select
+
+        from adapters.stock_repository import stock_batches_table
 
         rows = {
             r.id: r.quantity
@@ -489,3 +564,21 @@ def test_get_audit_log_includes_receive_originated_rows(repo, stock_engine):
 def test_get_audit_log_unknown_product_raises_not_found(repo):
     with pytest.raises(ProductNotFoundError):
         repo.get_audit_log("unknown", page=1, page_size=50)
+
+
+def test_commit_draws_sellable_batches_before_expired_ones(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=0)
+    expired = seed_batch(stock_engine, "p1", quantity=5, expiry_date=_today() - timedelta(days=1))
+    fresh = seed_batch(stock_engine, "p1", quantity=5, expiry_date=_today() + timedelta(days=3))
+    repo.reserve("p1", "order-1", 4, ttl_seconds=900)
+
+    repo.commit_reservation("p1", "order-1")
+
+    with stock_engine.connect() as conn:
+        from sqlalchemy import select
+
+        from adapters.stock_repository import stock_batches_table
+
+        rows = {r.id: r.quantity for r in conn.execute(select(stock_batches_table)).fetchall()}
+    assert rows[fresh["id"]] == 1, "drawn from the sellable batch"
+    assert rows[expired["id"]] == 5, "expired batch untouched"

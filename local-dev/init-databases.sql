@@ -9,3 +9,5 @@ CREATE DATABASE milkful_payment;
 CREATE DATABASE milkful_identity_auth;
 CREATE DATABASE milkful_subscription;
 CREATE DATABASE milkful_order;
+-- MA-37: Unleash feature-flag server's own database (it runs its own migrations).
+CREATE DATABASE unleash;

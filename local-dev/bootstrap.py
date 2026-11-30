@@ -48,6 +48,12 @@ USER_HTTP_URL = os.environ.get("LOCAL_DEV_USER_HTTP_URL", "http://localhost:8002
 PRICING_HTTP_URL = os.environ.get("LOCAL_DEV_PRICING_HTTP_URL", "http://localhost:8005")
 WALLET_HTTP_URL = os.environ.get("LOCAL_DEV_WALLET_HTTP_URL", "http://localhost:8006")
 CART_HTTP_URL = os.environ.get("LOCAL_DEV_CART_HTTP_URL", "http://localhost:8004")
+# MA-37: Unleash's client API, and the local-dev-only client token the
+# `unleash` container pre-creates (docker-compose.yml INIT_CLIENT_API_TOKENS).
+UNLEASH_CLIENT_URL = os.environ.get("LOCAL_DEV_UNLEASH_CLIENT_URL", "http://localhost:4242/api")
+UNLEASH_CLIENT_TOKEN = os.environ.get(
+    "LOCAL_DEV_UNLEASH_CLIENT_TOKEN", "default:development.local-dev-client-token"
+)
 SUBSCRIPTION_HTTP_URL = os.environ.get(
     "LOCAL_DEV_SUBSCRIPTION_HTTP_URL", "http://localhost:8008"
 )
@@ -814,6 +820,10 @@ def main() -> None:
             # Subscription's internal create.
             "ORDER_CART_INTERNAL_BASE_URL": CART_HTTP_URL,
             "ORDER_SUBSCRIPTION_INTERNAL_BASE_URL": SUBSCRIPTION_HTTP_URL,
+            # MA-37: stock reservation behind the ma-37-inventory-integration flag.
+            "ORDER_INVENTORY_INTERNAL_BASE_URL": INVENTORY_HTTP_URL,
+            "ORDER_UNLEASH_URL": UNLEASH_CLIENT_URL,
+            "ORDER_UNLEASH_API_TOKEN": UNLEASH_CLIENT_TOKEN,
             # Local dev only — Flutter web's browser-origin CORS block,
             # same reasoning as inventory/catalog/wallet's identical entries.
             "ORDER_CORS_ALLOW_ALL": "true",

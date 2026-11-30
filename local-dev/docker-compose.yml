@@ -37,6 +37,43 @@ services:
     ports:
       - "6379:6379"
 
+  # MA-37: Unleash feature-flag server. UI: http://localhost:4242
+  # (admin / unleash4all). Its own `unleash` database (created by
+  # init-databases.sql / apply_migrations.py, so it waits for bootstrap).
+  # The two tokens below are local-dev-only, pre-created at start-up:
+  # services read flags with the client token (bootstrap.py writes it into
+  # their .env.local), feature_flags.py manages them with the admin token.
+  unleash:
+    image: unleashorg/unleash-server:8.3.1
+    ports:
+      - "4242:4242"
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://milkful:milkful@postgres:5432/unleash
+      DATABASE_SSL: "false"
+      LOG_LEVEL: warn
+      INIT_ADMIN_API_TOKENS: "*:*.local-dev-admin-token"
+      INIT_CLIENT_API_TOKENS: "default:development.local-dev-client-token"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:4242/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # One-shot: makes sure every flag in feature_flags.py exists (created
+  # OFF; never flips an existing one). Toggle with
+  # `python feature_flags.py on|off <flag>` or the Unleash UI.
+  feature-flags:
+    image: milkful-bootstrap:local
+    command: ["python", "feature_flags.py", "seed"]
+    depends_on:
+      unleash:
+        condition: service_healthy
+    environment:
+      LOCAL_DEV_UNLEASH_URL: http://unleash:4242
+
   # One-shot provisioning step — the containerized equivalent of running
   # bootstrap.py / apply_migrations.py / seed_*.py by hand. Runs once
   # moto+postgres are healthy, writes each service's .env.local into a
@@ -49,6 +86,7 @@ services:
     build:
       context: ..
       dockerfile: local-dev/Dockerfile.bootstrap
+    image: milkful-bootstrap:local
     depends_on:
       moto:
         condition: service_healthy
@@ -74,6 +112,8 @@ services:
       # internal routes.
       LOCAL_DEV_CART_HTTP_URL: http://cart:8004
       LOCAL_DEV_SUBSCRIPTION_HTTP_URL: http://subscription:8008
+      # MA-37: Order reads the Unleash flag (client API) and calls Inventory.
+      LOCAL_DEV_UNLEASH_CLIENT_URL: http://unleash:4242/api
       LOCAL_DEV_ENV_OUTPUT_ROOT: /shared
     volumes:
       - identity-auth-env:/shared/identity-auth

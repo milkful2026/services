@@ -31,8 +31,9 @@ defines), flagged in the impl-plan PR description, not silently assumed.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 
+from shared.adapters.db_operation import SqlAlchemyOperationMixin
 from sqlalchemy import (
     Column,
     Date,
@@ -43,7 +44,10 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    and_,
+    case,
     func,
+    or_,
     select,
 )
 from sqlalchemy.engine import Engine
@@ -67,7 +71,6 @@ from domain.models import (
     StockState,
     StockSummary,
 )
-from shared.adapters.db_operation import SqlAlchemyOperationMixin
 
 metadata = MetaData()
 
@@ -131,6 +134,48 @@ def create_schema(engine: Engine) -> None:
     metadata.create_all(engine)
 
 
+# Fixed offset, same as Order/Subscription (India has no DST), so no
+# tz-database dependency.
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _today() -> date:
+    """Sellability is judged on the IST calendar date — a batch with
+    expiry_date 2 Dec is sellable until midnight IST, where every customer
+    and delivery is."""
+    return datetime.now(_IST).date()
+
+
+def _unsellable_condition(today: date):
+    """MA-37 Step 0: a batch is unsellable today when it has expired or
+    hasn't arrived yet. A NULL expiry/available_from never makes it so."""
+    return or_(
+        and_(
+            stock_batches_table.c.expiry_date.is_not(None),
+            stock_batches_table.c.expiry_date < today,
+        ),
+        and_(
+            stock_batches_table.c.available_from.is_not(None),
+            stock_batches_table.c.available_from > today,
+        ),
+    )
+
+
+def _unsellable_by_product(conn, product_ids: list[str], today: date) -> dict[str, int]:
+    if not product_ids:
+        return {}
+    rows = conn.execute(
+        select(stock_batches_table.c.product_id, func.sum(stock_batches_table.c.quantity))
+        .where(
+            stock_batches_table.c.product_id.in_(product_ids),
+            stock_batches_table.c.quantity > 0,
+            _unsellable_condition(today),
+        )
+        .group_by(stock_batches_table.c.product_id)
+    ).fetchall()
+    return {row[0]: int(row[1] or 0) for row in rows}
+
+
 def new_batch_id() -> str:
     return str(uuid.uuid4())
 
@@ -188,14 +233,16 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
                 ).fetchone()
                 if stock_row is None:
                     return None
-                stock = _row_to_stock(stock_row)
+                today = _today()
+                unsellable = _unsellable_by_product(conn, [product_id], today)
+                stock = _row_to_stock(stock_row, unsellable.get(product_id, 0))
                 next_batch_row = None
                 if stock.available <= 0:
                     next_batch_row = conn.execute(
                         select(stock_batches_table)
                         .where(
                             stock_batches_table.c.product_id == product_id,
-                            stock_batches_table.c.available_from.is_not(None),
+                            stock_batches_table.c.available_from > today,
                             stock_batches_table.c.quantity > 0,
                         )
                         .order_by(stock_batches_table.c.available_from)
@@ -219,7 +266,12 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
                     ).fetchone()
                     if stock_row is None:
                         raise ProductNotFoundError(f"Unknown product {product_id!r}")
-                    stock = _row_to_stock(stock_row)
+                    # Sellable-now check (MA-37 Step 0): expired and future
+                    # batches don't count, read under the stock-row lock.
+                    stock = _row_to_stock(
+                        stock_row,
+                        _unsellable_by_product(conn, [product_id], _today()).get(product_id, 0),
+                    )
 
                     existing = conn.execute(
                         select(reservations_table).where(
@@ -504,13 +556,21 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
         caller's own transaction/lock (the stock row is already locked by
         the caller), so no separate lock is taken here."""
         remaining = quantity
+        # Sellable batches first, oldest expiry first (MA-37 Step 0) — a
+        # reservation was only ever granted against sellable units, so
+        # drawing an expired or not-yet-arrived batch here would leave the
+        # sellable stock overstated. Unsellable batches are only touched
+        # if the sellable ones run out (on_hand/batch drift).
         batch_rows = conn.execute(
             select(stock_batches_table)
             .where(
                 stock_batches_table.c.product_id == product_id,
                 stock_batches_table.c.quantity > 0,
             )
-            .order_by(stock_batches_table.c.expiry_date)
+            .order_by(
+                case((_unsellable_condition(_today()), 1), else_=0),
+                stock_batches_table.c.expiry_date,
+            )
         ).fetchall()
         for batch_row in batch_rows:
             if remaining <= 0:
@@ -689,7 +749,11 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
                 all_rows = conn.execute(
                     select(stock_table).order_by(stock_table.c.product_id)
                 ).fetchall()
-                stocks = [_row_to_stock(r) for r in all_rows]
+                today = _today()
+                unsellable = _unsellable_by_product(
+                    conn, [r.product_id for r in all_rows], today
+                )
+                stocks = [_row_to_stock(r, unsellable.get(r.product_id, 0)) for r in all_rows]
 
                 # Only products currently at available<=0 ever need a
                 # batch lookup for AVAILABLE_FROM derivation (FR-1's own
@@ -701,7 +765,7 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
                         select(stock_batches_table)
                         .where(
                             stock_batches_table.c.product_id.in_(zero_available_ids),
-                            stock_batches_table.c.available_from.is_not(None),
+                            stock_batches_table.c.available_from > today,
                             stock_batches_table.c.quantity > 0,
                         )
                         .order_by(stock_batches_table.c.product_id, stock_batches_table.c.available_from)
@@ -786,7 +850,7 @@ def _to_summary(stock: Stock, next_available_from: date | None) -> StockSummary:
     )
 
 
-def _row_to_stock(row) -> Stock:
+def _row_to_stock(row, unsellable: int = 0) -> Stock:
     return Stock(
         product_id=row.product_id,
         on_hand=int(row.on_hand),
@@ -794,6 +858,7 @@ def _row_to_stock(row) -> Stock:
         low_stock_threshold=int(row.low_stock_threshold),
         created_at=row.created_at,
         updated_at=row.updated_at,
+        unsellable=unsellable,
     )
 
 

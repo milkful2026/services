@@ -289,3 +289,38 @@ class LeaseLostError(OrderError):
 
     error_code = "LEASE_LOST"
     http_status = 409
+
+
+# --- MA-37: inventory stock reservation ---
+
+
+class InventoryUnavailableError(OrderError):
+    """Inventory unreachable (after retries) or answering outside its
+    contract — transient. A checkout reserving stock fails closed as a
+    retryable CHECKOUT_INCOMPLETE; Ops can switch the MA-37 flag off if
+    Inventory stays down."""
+
+    error_code = "INVENTORY_UNAVAILABLE"
+    http_status = 503
+
+
+class StockShortError(Exception):
+    """Inventory's definite "not enough" for one product (409
+    INSUFFICIENT_STOCK, or no stock row at all). Internal to checkout —
+    surfaced to the customer as OutOfStockError, listing every short line."""
+
+    def __init__(self, product_id: str, *, requested: int, available: int) -> None:
+        super().__init__(f"{product_id}: requested {requested}, available {available}")
+        self.product_id = product_id
+        self.requested = requested
+        self.available = available
+
+
+class OutOfStockError(OrderError):
+    """MA-37: one or more one-time lines can't be reserved. Nothing was
+    charged; the cart is untouched. `details.items`:
+    [{productId, requested, available}] so the app can point at the lines
+    and offer to reduce or remove them."""
+
+    error_code = "OUT_OF_STOCK"
+    http_status = 409

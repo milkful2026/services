@@ -15,6 +15,12 @@ resumes where the last attempt stopped):
     clear    (FR-7): remove the checked-out lines from the cart
     done     -> COMPLETED, result stored for replay (FR-9)
 
+MA-37 (behind the `ma-37-inventory-integration` flag): just before the
+charge, the one-time order's stock is reserved in Inventory under the
+order id (idempotent, so a resume repeats it safely). A short line ends
+the checkout uncharged with OUT_OF_STOCK; a failed charge or a cancel
+hands the reservation back; the sweep commits it at the delivery cut-off.
+
 Double-charge protection is layered: the client's persisted key, the
 `checkouts` (user, key) unique, `orders.checkout_id` unique, and Wallet's
 own `order:{orderId}` ledger ref. No external call ever runs inside a DB
@@ -35,7 +41,7 @@ from domain.checkout_models import (
     CheckoutStep,
     SubscriptionLineResult,
 )
-from domain.cutoff import IST, delivery_cutoff_passed
+from domain.cutoff import IST, delivery_cutoff_moment, delivery_cutoff_passed
 from domain.exceptions import (
     AddressLookupUnavailableError,
     CartChangedError,
@@ -50,12 +56,15 @@ from domain.exceptions import (
     DeliveryAddressUnknownError,
     DependencyUnavailableError,
     InsufficientBalanceError,
+    InventoryUnavailableError,
     LeaseLostError,
     LineInvalidError,
     OrderError,
+    OutOfStockError,
     PriceChangedError,
     PricingUnavailableError,
     ProductPricingUnknownError,
+    StockShortError,
     StoredCheckoutFailureError,
     SubscriptionRejectedError,
     SubscriptionUnavailableError,
@@ -63,7 +72,17 @@ from domain.exceptions import (
     WalletNotActiveError,
     WalletUnavailableError,
 )
-from domain.models import Order, OrderItem, OrderSource, OrderStatus, Voided
+from domain.feature_flags import INVENTORY_INTEGRATION
+from domain.models import (
+    FAILURE_CUTOFF_PASSED,
+    FAILURE_OUT_OF_STOCK,
+    Order,
+    OrderItem,
+    OrderSource,
+    OrderStatus,
+    StockState,
+    Voided,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +96,12 @@ _SCHEDULE_FOR_FREQUENCY = {"DAILY": "DAILY", "ALTERNATE_DAYS": "ALTERNATE_DAYS"}
 # it (every dependency call times out in seconds), so a new-key request
 # may resume it instead of being blocked by it forever.
 _ABANDONED_AFTER = timedelta(minutes=2)
+
+# MA-37: a reservation outlives the order's delivery cut-off (when the
+# sweep commits it) by this much, so a sweep outage can't let Inventory's
+# TTL sweep release stock a confirmed order still needs.
+_RESERVATION_GRACE = timedelta(hours=24)
+_MIN_RESERVATION_TTL_SECONDS = 3600
 
 
 def new_checkout_id() -> str:
@@ -102,6 +127,8 @@ class CheckoutService:
         cutoff_hour_ist: int,
         subscription_min_balance_paise: int,
         lease_seconds: float = 120,
+        inventory_client=None,
+        feature_flags=None,
     ) -> None:
         self._repo = repository
         self._cart = cart_client
@@ -112,6 +139,8 @@ class CheckoutService:
         self._cutoff_hour_ist = cutoff_hour_ist
         self._subscription_min_balance_paise = subscription_min_balance_paise
         self._lease_seconds = lease_seconds
+        self._inventory = inventory_client
+        self._flags = feature_flags
 
     # --- FR-1/FR-2 entry point ---
 
@@ -302,8 +331,14 @@ class CheckoutService:
         CHECKOUT_CANCELLED stored. Only for an order that can never be
         charged (voided, or ₹0)."""
         exc = CheckoutCancelledError(_CANCELLED_MESSAGE, {"checkoutId": checkout.id})
+        released = self._release_stock(order)
         self._repo.cancel_checkout_and_order(
-            checkout.id, order.id, checkout.claim_owner, {"error": _error_body(exc)}
+            checkout.id,
+            order.id,
+            checkout.claim_owner,
+            {"error": _error_body(exc)},
+            failure_reason=FAILURE_CUTOFF_PASSED,
+            stock_state=StockState.RELEASED if released else None,
         )
         logger.info(
             "checkout.cancelled_cutoff_passed",
@@ -524,6 +559,7 @@ class CheckoutService:
     def _run(self, checkout: Checkout, correlation_id: str, known_balance_paise: int | None):
         balance_after = known_balance_paise
         if checkout.step == CheckoutStep.STARTED:
+            self._reserve_stock(checkout, correlation_id)
             balance_after = self._charge(checkout, correlation_id, balance_after)
             self._repo.update_checkout(checkout.id, step=CheckoutStep.PAID)
             checkout.step = CheckoutStep.PAID
@@ -609,6 +645,10 @@ class CheckoutService:
         """FR-5 — a declined charge ends the checkout: no subscription is
         created and the cart is left untouched. Stored so a same-key
         replay returns the identical error."""
+        if checkout.order_id is not None:
+            order = self._repo.get(checkout.order_id)
+            if order is not None and self._release_stock(order):
+                self._repo.set_stock_state(order.id, StockState.RELEASED)
         if reason == "WALLET_NOT_ACTIVE":
             exc: OrderError = WalletNotActiveError(
                 "The wallet isn't active yet", {"checkoutId": checkout.id}
@@ -638,6 +678,137 @@ class CheckoutService:
             "checkout.payment_failed", extra={"checkoutId": checkout.id, "reason": reason}
         )
         raise exc
+
+    # --- MA-37: inventory stock reservation ---
+
+    def _inventory_on(self, checkout: Checkout) -> bool:
+        if self._inventory is None or self._flags is None:
+            return False
+        return self._flags.is_enabled(INVENTORY_INTEGRATION, {"userId": checkout.user_id})
+
+    def _reserve_stock(self, checkout: Checkout, correlation_id: str) -> None:
+        """Reserve every one-time line's stock under the order id, all or
+        nothing, before the charge. Idempotent: a resume that already
+        reserved (stock_state RESERVED) skips straight on, and Inventory
+        replays a repeated reserve for the same (product, order)."""
+        if checkout.order_id is None:
+            return  # subscription-only cart — nothing ships from this checkout
+        order = self._repo.get(checkout.order_id)
+        if order is None or order.status != OrderStatus.CREATED:
+            return  # already charged or failed: past this step
+        if order.stock_state == StockState.RESERVED or not self._inventory_on(checkout):
+            return
+
+        ttl_seconds = self._reservation_ttl_seconds(order.delivery_date)
+        short: list[dict] = []
+        for product_id, quantity in _quantities_by_product(order):
+            self._renew_lease(checkout)
+            try:
+                status = self._inventory.reserve(
+                    product_id, order.id, quantity, ttl_seconds, correlation_id
+                )
+            except StockShortError as exc:
+                short.append(
+                    {
+                        "productId": product_id,
+                        "requested": exc.requested,
+                        "available": exc.available,
+                    }
+                )
+                continue
+            except InventoryUnavailableError as exc:
+                # What was reserved stays reserved — the retry replays it.
+                logger.warning(
+                    "checkout.incomplete", extra={"checkoutId": checkout.id, "at": "reserve"}
+                )
+                raise CheckoutIncompleteError(
+                    "Couldn't finish placing the order — retry to continue",
+                    {"checkoutId": checkout.id},
+                ) from exc
+            if status != StockState.RESERVED.value:
+                # The key already resolved RELEASED (or, impossibly before a
+                # charge, COMMITTED) — nothing is held for this order.
+                logger.warning(
+                    "checkout.reservation_not_held",
+                    extra={"checkoutId": checkout.id, "productId": product_id, "status": status},
+                )
+                short.append({"productId": product_id, "requested": quantity, "available": 0})
+
+        if short:
+            self._fail_out_of_stock(checkout, order, short, correlation_id)
+            return  # only if the order turned out to be charged already
+        self._repo.set_stock_state(order.id, StockState.RESERVED)
+        logger.info(
+            "checkout.stock_reserved", extra={"checkoutId": checkout.id, "orderId": order.id}
+        )
+
+    def _fail_out_of_stock(
+        self, checkout: Checkout, order: Order, short: list[dict], correlation_id: str
+    ) -> None:
+        """End the checkout uncharged: hand back whatever was reserved, then
+        cancel the order with a replayable OUT_OF_STOCK. A paid-for order is
+        first fenced with a Wallet void (MA-142 — only a void proves no
+        debit can land, e.g. from an earlier attempt run with the flag off
+        whose response was lost); if Wallet says it was already debited,
+        the order is honoured instead (returns, and the charge step
+        confirms it)."""
+        self._release_reservations(order, correlation_id)
+        if order.amount_paise > 0:
+            self._renew_lease(checkout)
+            try:
+                outcome = self._wallet.void_debit(order.user_id, order.id)
+            except WalletUnavailableError as exc:
+                raise CheckoutIncompleteError(
+                    "Couldn't finish placing the order — retry to continue",
+                    {"checkoutId": checkout.id},
+                ) from exc
+            if not isinstance(outcome, Voided):
+                logger.warning(
+                    "checkout.charged_despite_short_stock",
+                    extra={"checkoutId": checkout.id, "orderId": order.id, "items": short},
+                )
+                return
+        exc = OutOfStockError(
+            "Some items are out of stock", {"checkoutId": checkout.id, "items": short}
+        )
+        self._repo.cancel_checkout_and_order(
+            checkout.id,
+            order.id,
+            checkout.claim_owner,
+            {"error": _error_body(exc)},
+            failure_reason=FAILURE_OUT_OF_STOCK,
+            stock_state=StockState.RELEASED,
+        )
+        logger.info(
+            "checkout.out_of_stock",
+            extra={"checkoutId": checkout.id, "orderId": order.id, "items": short},
+        )
+        raise exc
+
+    def _release_stock(self, order: Order) -> bool:
+        """Hand back a RESERVED order's stock (best effort). True if the
+        order held a reservation, so the caller records RELEASED."""
+        if order.stock_state != StockState.RESERVED or self._inventory is None:
+            return False
+        self._release_reservations(order, "")
+        return True
+
+    def _release_reservations(self, order: Order, correlation_id: str) -> None:
+        """Best effort: an unreachable Inventory leaves the reservation to
+        its TTL rather than blocking a checkout that is already failing."""
+        for product_id, _quantity in _quantities_by_product(order):
+            try:
+                self._inventory.release(product_id, order.id, correlation_id)
+            except InventoryUnavailableError:
+                logger.warning(
+                    "checkout.stock_release_failed",
+                    extra={"orderId": order.id, "productId": product_id},
+                )
+
+    def _reservation_ttl_seconds(self, delivery_date: date) -> int:
+        expires = delivery_cutoff_moment(delivery_date, self._cutoff_hour_ist) + _RESERVATION_GRACE
+        remaining = int((expires - datetime.now(UTC)).total_seconds())
+        return max(remaining, _MIN_RESERVATION_TTL_SECONDS)
 
     def _confirmed_payload(
         self, order: Order, checkout: Checkout, now: datetime, correlation_id: str
@@ -842,6 +1013,15 @@ _NEEDS_ATTENTION_MESSAGE = (
     "We couldn't finish this order automatically. Our team has been alerted, "
     "and you won't be charged twice."
 )
+
+
+def _quantities_by_product(order: Order) -> list[tuple[str, int]]:
+    """One reservation per product (Inventory keys it on product + order),
+    so two lines of the same product reserve their combined quantity."""
+    totals: dict[str, int] = {}
+    for item in order.item_list():
+        totals[item.product_id] = totals.get(item.product_id, 0) + item.quantity
+    return list(totals.items())
 
 
 def _subscription_key(

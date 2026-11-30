@@ -98,6 +98,9 @@ def _apply(service_dir: str, database: str) -> None:
 def main() -> None:
     for service_dir, database in _TARGETS:
         _apply(service_dir, database)
+    # MA-37: the Unleash container migrates its own schema — it only needs
+    # the empty database to exist (init-databases.sql covers fresh volumes).
+    _ensure_database_exists("unleash")
     print("\nDone.")
 
 
