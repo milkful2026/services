@@ -13,4 +13,4 @@ COPY . .
 
 WORKDIR /app/local-dev
 
-CMD ["sh", "-c", "python bootstrap.py && python apply_migrations.py && python seed_inventory_zones.py && python seed_user_zone_slots.py && python seed_catalog_products.py"]
+CMD ["sh", "-c", "python bootstrap.py && python apply_migrations.py && python seed_inventory_zones.py && python seed_user_zone_slots.py && python seed_catalog_products.py && python seed_inventory_batches.py"]

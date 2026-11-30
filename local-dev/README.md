@@ -325,6 +325,47 @@ wiring: subscription create → Daily Run → SubscriptionOrderDue → Order Ser
 Pricing quote → Wallet debit → CONFIRMED order, wallet balance decremented by the exact quoted
 amount.
 
+## Feature flags (Unleash) and inventory stock (MA-37)
+
+Option A runs a real [Unleash](https://www.getunleash.io) server at
+http://localhost:4242 (log in as `admin` / `unleash4all`). The one-shot
+`feature-flags` container creates every flag in `feature_flags.py`, **OFF**,
+and never flips one that already exists. Services read flags through
+`shared/adapters/feature_flags.py`; with no Unleash configured, or Unleash
+down, every flag uses its default (off), so nothing breaks.
+
+```bash
+python feature_flags.py status
+python feature_flags.py on  ma-37-inventory-integration   # Order picks it up in ~15-20 s
+python feature_flags.py off ma-37-inventory-integration
+```
+
+`ma-37-inventory-integration`, when **on**:
+
+- **Checkout** reserves each one-time line's stock in Inventory, keyed on the
+  order id, before charging the wallet. If any line is short, checkout returns
+  `409 OUT_OF_STOCK` with `details.items: [{productId, requested, available}]`.
+  Nothing is charged, every line that did reserve is released, and the cart
+  is left alone.
+- **A failed charge, or a checkout cancelled at the cut-off,** releases the
+  reservation. A **customer cancel** releases it through the `OrderCancelled`
+  event, which Inventory consumes.
+- **At the delivery cut-off** (8 PM IST the day before), Order's sweep commits
+  the reservation, which is when the stock leaves `onHand`. Until then it is
+  only *reserved*, so a cancel can still hand it back. The sweep also commits
+  orders reserved while the flag was on, after it is switched off.
+
+When **off**, Order makes no Inventory calls at all (the pre-MA-37 behaviour).
+Subscription deliveries (the Daily Run) aren't reserved yet in either state.
+
+**Stock.** `seed_inventory_batches.py`, run by the bootstrap container, tops
+up every seeded product to 100 sellable units, in a batch that expires 30 days
+out. Spinach is deliberately capped at 5, so the out-of-stock path is easy to
+hit: with the flag on, order 6. Check stock with
+`curl http://localhost:8000/v1/inventory/spinach`. Expired batches, and
+batches whose `availableFrom` is still in the future, don't count as
+available.
+
 ## Exercising Admin RBAC (MA-47)
 
 Two things moto and real AWS make impossible to run locally exactly as production code does are

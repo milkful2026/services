@@ -19,6 +19,13 @@ escalated.
 Escalated orders whose charge is unknown are settled against Wallet each
 run (FR-4b), and a charged one is alarmed.
 
+Orders holding an Inventory stock reservation (MA-37) are committed once
+their delivery cut-off passes — the order is locked in, so its stock
+leaves on_hand. Until then it stays only *reserved*, so a customer cancel
+before the cut-off can hand it back (Inventory releases it on the
+OrderCancelled event). This pass runs whatever the feature flag says: it
+only touches orders that actually reserved stock.
+
 Customer cancels whose refund is still PENDING (MA-154 FR-5) are refunded
 through the same step the cancel request runs, once they're a minute old
 (so the request's own attempt isn't raced).
@@ -31,15 +38,16 @@ rather than retried for ever.
 
 import logging
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from domain.checkout_models import CheckoutStatus, CheckoutStep
-from domain.cutoff import delivery_cutoff_passed
+from domain.cutoff import IST, delivery_cutoff_passed
 from domain.exceptions import (
     CheckoutCancelledError,
     CheckoutIncompleteError,
     DebitVoidedError,
     InsufficientBalanceError,
+    InventoryUnavailableError,
     LeaseLostError,
     OrderError,
     WalletNotActiveError,
@@ -51,6 +59,7 @@ from domain.models import (
     ChargeState,
     OrderStatus,
     RefundState,
+    StockState,
     Voided,
 )
 
@@ -79,6 +88,8 @@ class SweepService:
         batch_size: int,
         checkout_service=None,
         checkout_stale_seconds: float = 600,
+        inventory_client=None,
+        cutoff_hour_ist: int = 20,
     ) -> None:
         self._repo = repository
         self._order_service = order_service
@@ -92,6 +103,8 @@ class SweepService:
         self._batch_size = batch_size
         self._checkout_service = checkout_service
         self._checkout_stale_seconds = checkout_stale_seconds
+        self._inventory = inventory_client
+        self._cutoff_hour_ist = cutoff_hour_ist
 
     # --- FR-4: stuck subscription orders ---
 
@@ -254,6 +267,63 @@ class SweepService:
             },
         )
         return "escalated_charged"
+
+    # --- MA-37: commit reserved stock at the delivery cut-off ---
+
+    def commit_reserved_stock(self, correlation_id: str, now: datetime) -> Counter:
+        counts: Counter = Counter()
+        if self._inventory is None:
+            return counts
+        for order_id in self._repo.list_orders_to_commit_stock(
+            self._latest_locked_delivery_date(now), self._batch_size
+        ):
+            counts["found"] += 1
+            try:
+                outcome = self._commit_order_stock(order_id, correlation_id)
+            except Exception:  # noqa: BLE001 — one record never stops the run
+                logger.exception(
+                    "sweep.stock_commit: unexpected error",
+                    extra={"orderId": order_id, "correlationId": correlation_id},
+                )
+                outcome = "error"
+            counts[outcome] += 1
+        return counts
+
+    def _latest_locked_delivery_date(self, now: datetime):
+        """The latest delivery date whose cut-off (`cutoff_hour_ist`:00 IST
+        the day before) has passed: tomorrow once today's cut-off is past,
+        else today."""
+        local = now.astimezone(IST)
+        today = local.date()
+        return today + timedelta(days=1) if local.hour >= self._cutoff_hour_ist else today
+
+    def _commit_order_stock(self, order_id: str, correlation_id: str) -> str:
+        """Commit each product's reservation (idempotent in Inventory), then
+        record COMMITTED. A reservation Inventory no longer holds (e.g. its
+        TTL ran out during a long sweep outage) is logged, not retried for
+        ever — the order is locked in either way."""
+        order = self._repo.get(order_id)
+        if order is None or order.stock_state != StockState.RESERVED:
+            return "skipped"
+        totals: dict[str, int] = {}
+        for item in order.item_list():
+            totals[item.product_id] = totals.get(item.product_id, 0) + item.quantity
+        missing = []
+        try:
+            for product_id in totals:
+                status = self._inventory.commit(product_id, order.id, correlation_id)
+                if status != StockState.COMMITTED.value:
+                    missing.append({"productId": product_id, "status": status})
+        except InventoryUnavailableError:
+            return "inventory_unavailable"  # next run retries
+        if missing:
+            logger.error(
+                "sweep.stock_commit: reservation not held at cut-off",
+                extra={"orderId": order.id, "products": missing, "correlationId": correlation_id},
+            )
+            self._metrics.emit("order.stock.commit_missing", value=len(missing))
+        self._repo.set_stock_state(order.id, StockState.COMMITTED)
+        return "committed"
 
     # --- MA-154 FR-5: refunds still PENDING ---
 

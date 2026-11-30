@@ -59,6 +59,7 @@ from domain.models import (
     OrdersPage,
     OrderStatus,
     RefundState,
+    StockState,
 )
 
 metadata = MetaData()
@@ -102,6 +103,8 @@ orders_table = Table(
     Column("cancelled_at", DateTime(timezone=True), nullable=True),
     Column("refund_state", Text, nullable=True),
     Column("refunded_at", DateTime(timezone=True), nullable=True),
+    # MA-37 inventory reservation (0005_stock_reservation.sql).
+    Column("stock_state", Text, nullable=True),
     UniqueConstraint(
         "subscription_id", "delivery_date", name="uq_orders_subscription_delivery_date"
     ),
@@ -112,6 +115,10 @@ orders_table = Table(
     CheckConstraint(
         "refund_state IN ('PENDING', 'REFUNDED', 'NOT_REQUIRED')",
         name="orders_refund_state_check",
+    ),
+    CheckConstraint(
+        "stock_state IN ('RESERVED', 'COMMITTED', 'RELEASED')",
+        name="orders_stock_state_check",
     ),
     CheckConstraint(
         "(source = 'SUBSCRIPTION' AND subscription_id IS NOT NULL"
@@ -804,6 +811,15 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                         cancel_reason=reason.value if reason else None,
                         cancelled_at=now.astimezone(UTC),
                         refund_state=refund_state.value,
+                        # MA-37: Inventory releases a reserved order's stock
+                        # on the OrderCancelled event written below.
+                        stock_state=case(
+                            (
+                                orders_table.c.stock_state == StockState.RESERVED.value,
+                                StockState.RELEASED.value,
+                            ),
+                            else_=orders_table.c.stock_state,
+                        ),
                     )
                 )
                 if result.rowcount != 1:
@@ -846,6 +862,35 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                     )
                 )
         return result.rowcount == 1
+
+    # --- MA-37: inventory stock reservation ---
+
+    def set_stock_state(self, order_id: str, stock_state: StockState) -> None:
+        with self._db_operation("set_stock_state", "Failed to record stock state"):
+            with self._engine.begin() as conn:
+                conn.execute(
+                    orders_table.update()
+                    .where(orders_table.c.id == order_id)
+                    .values(stock_state=stock_state.value)
+                )
+
+    def list_orders_to_commit_stock(self, latest_delivery_date: date, limit: int) -> list[str]:
+        """CONFIRMED orders still holding a RESERVED reservation whose
+        delivery date is at or before `latest_delivery_date` (the caller
+        passes the latest date whose cut-off has passed), oldest first."""
+        with self._db_operation("list_orders_to_commit_stock", "Failed to list orders"):
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(orders_table.c.id)
+                    .where(
+                        orders_table.c.stock_state == StockState.RESERVED.value,
+                        orders_table.c.status == OrderStatus.CONFIRMED.value,
+                        orders_table.c.delivery_date <= latest_delivery_date,
+                    )
+                    .order_by(orders_table.c.delivery_date, orders_table.c.seq)
+                    .limit(limit)
+                ).fetchall()
+        return [r.id for r in rows]
 
     def list_pending_refunds(self, older_than_seconds: float, limit: int) -> list[str]:
         """FR-5 — PENDING refunds cancelled more than `older_than_seconds`
@@ -962,7 +1007,14 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                 )
 
     def cancel_checkout_and_order(
-        self, checkout_id: str, order_id: str, owner: str, result: dict
+        self,
+        checkout_id: str,
+        order_id: str,
+        owner: str,
+        result: dict,
+        *,
+        failure_reason: str = FAILURE_CUTOFF_PASSED,
+        stock_state: StockState | None = None,
     ) -> None:
         """PD-1, one transaction: the never-charged order (voided in Wallet,
         or ₹0) -> CANCELLED, NOT_CHARGED, and the checkout -> CANCELLED
@@ -979,8 +1031,9 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                     )
                     .values(
                         status=OrderStatus.CANCELLED.value,
-                        failure_reason=FAILURE_CUTOFF_PASSED,
+                        failure_reason=failure_reason,
                         charge_state=ChargeState.NOT_CHARGED.value,
+                        **({"stock_state": stock_state.value} if stock_state else {}),
                     )
                 ).rowcount
                 checkout_rows = conn.execute(
@@ -1103,6 +1156,7 @@ def _row_to_order(row, items: list[OrderItem] | None = None) -> Order:
         cancelled_at=row.cancelled_at,
         refund_state=RefundState(row.refund_state) if row.refund_state else None,
         refunded_at=row.refunded_at,
+        stock_state=StockState(row.stock_state) if row.stock_state else None,
     )
 
 

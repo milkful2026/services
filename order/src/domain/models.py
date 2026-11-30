@@ -24,6 +24,21 @@ FAILURE_CUTOFF_PASSED = "CUTOFF_PASSED"
 FAILURE_SWEEP_EXHAUSTED = "SWEEP_EXHAUSTED"
 # MA-154: the customer cancelled a CONFIRMED order before the cut-off.
 FAILURE_CUSTOMER_CANCELLED = "CUSTOMER_CANCELLED"
+# MA-37: a checkout order whose stock couldn't be reserved (never charged).
+FAILURE_OUT_OF_STOCK = "OUT_OF_STOCK"
+
+
+class StockState(StrEnum):
+    """MA-37 `orders.stock_state` — set only on an order whose stock was
+    reserved in Inventory (the feature flag was on at checkout); NULL on
+    every other order. RESERVED from checkout until the delivery cut-off,
+    when the sweep commits it (deducts on_hand) -> COMMITTED; RELEASED when
+    the checkout failed and the reservation was handed back. A customer
+    cancel releases it in Inventory through the OrderCancelled event."""
+
+    RESERVED = "RESERVED"
+    COMMITTED = "COMMITTED"
+    RELEASED = "RELEASED"
 
 
 class CancelReason(StrEnum):
@@ -98,6 +113,8 @@ class Order:
     cancelled_at: datetime | None = None
     refund_state: RefundState | None = None
     refunded_at: datetime | None = None
+    # MA-37 inventory reservation.
+    stock_state: StockState | None = None
 
     @property
     def is_customer_cancelled(self) -> bool:

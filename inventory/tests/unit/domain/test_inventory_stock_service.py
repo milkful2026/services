@@ -179,11 +179,14 @@ def test_receive_can_schedule_a_future_available_from(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
+    # Relative dates: a hard-coded availableFrom turned "in the past" (and
+    # this test started failing) the day the calendar passed it.
+    available_from = date.today() + timedelta(days=3)
     batch, _stock, _audit = service.receive(
-        "p1", 5, date(2026, 12, 25), "admin-1", None, date(2026, 11, 1)
+        "p1", 5, date.today() + timedelta(days=30), "admin-1", None, available_from
     )
 
-    assert batch.available_from == date(2026, 11, 1)
+    assert batch.available_from == available_from
 
 
 # --- FR-6 publish decisions ----------------------------------------------

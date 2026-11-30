@@ -33,7 +33,7 @@ from adapters.order_events_consumer import OrderEventsConsumer  # noqa: E402
 from config.env import get_settings  # noqa: E402
 from handlers import sweep  # noqa: E402
 from handlers.app import app  # noqa: E402
-from handlers.dependencies import get_order_service  # noqa: E402
+from handlers.dependencies import get_feature_flags, get_order_service  # noqa: E402
 from handlers.health import consumer_health, sweep_health  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,11 @@ def _run_sweep() -> None:
 
 
 def main() -> None:
+    # MA-37: start the Unleash client before serving. Its first fetch
+    # blocks (≈13 s of SDK retries when Unleash is down) — paid once here
+    # rather than by the first checkout request. It then keeps polling, so
+    # an Unleash that comes up later is picked up without a restart.
+    get_feature_flags()
     threading.Thread(target=_run_consumer, daemon=True, name="order-events-consumer").start()
     if get_settings().sweep_enabled:
         threading.Thread(target=_run_sweep, daemon=True, name="order-sweep").start()

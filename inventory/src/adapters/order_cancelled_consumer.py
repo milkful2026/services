@@ -7,8 +7,18 @@ consumer is implemented and tested against a fake/moto-published event
 now, same documented posture MA-118 §11 Risk 1 already states for this
 exact gap.
 
-Payload contract (not specified further by MA-118 itself — defined here,
-the minimum FR-5 needs): `{"payload": {"orderId": "..."}}`. Releases
+Payload contract: Order Service's real `OrderCancelled` event
+(shared/events/OrderCancelled.schema.json) carries `orderId` at the top
+level of the EventBridge `detail` — never under a `payload` key. MA-37
+Step 0 fixed this consumer, which originally required
+`{"payload": {"orderId": ...}}` and so sent every real cancel to the DLQ.
+Accepted shapes, in order (see `_extract_order_cancelled`):
+- the bare `detail` (local-dev's rule target unwraps it — bootstrap.py's
+  `unwrap_detail=True`): `{"orderId": ..., "correlationId": ...}`;
+- the full EventBridge envelope (a rule target with no input
+  transformer): `{"detail": {"orderId": ...}, ...}`;
+- the legacy `{"payload": {"orderId": ...}}` shape, kept so any message
+  already queued in that shape still drains. Releases
 every reservation still RESERVED for that `orderId` across every product
 it touched (InventoryStockService.handle_order_cancelled), the same
 effect as an explicit POST /inventory/release per product — idempotent
@@ -68,8 +78,8 @@ class OrderCancelledConsumer:
         correlation_id = self._correlation_id
         try:
             body = json.loads(message["Body"])
-            correlation_id = body.get("correlationId", self._correlation_id)
-            order_id = body["payload"]["orderId"]
+            correlation_id = _correlation_id_of(body) or self._correlation_id
+            order_id = _order_id_of(body)
             if not isinstance(order_id, str) or not order_id:
                 raise TypeError(f"orderId must be a non-empty string, got {order_id!r}")
             self._stock_service.handle_order_cancelled(order_id)
@@ -105,3 +115,29 @@ class OrderCancelledConsumer:
                 "order_cancelled_consumer.delete_message failed",
                 extra={"correlationId": correlation_id, "error": str(exc)},
             )
+
+
+def _event_body(body: object) -> dict:
+    """The dict that carries `orderId` in any accepted shape (module
+    docstring): the `detail` or legacy `payload` wrapper if present, else
+    the body itself (bare, unwrapped detail)."""
+    if not isinstance(body, dict):
+        raise TypeError(f"message body must be a JSON object, got {type(body).__name__}")
+    for key in ("detail", "payload"):
+        nested = body.get(key)
+        if isinstance(nested, dict):
+            return nested
+    return body
+
+
+def _correlation_id_of(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    inner = _event_body(body)
+    return inner.get("correlationId") or body.get("correlationId")
+
+
+def _order_id_of(body: object) -> object:
+    """Raises KeyError/TypeError when there's no orderId — the caller
+    leaves such a message for retry/DLQ."""
+    return _event_body(body)["orderId"]

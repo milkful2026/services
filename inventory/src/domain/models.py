@@ -63,10 +63,20 @@ class Stock:
     low_stock_threshold: int
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # MA-37 Step 0: units in batches that can't be sold today — expired
+    # (expiry_date < today) or not yet available (available_from > today).
+    # Still part of on_hand (on_hand is the physical system-of-record
+    # total until Ops writes them off / they arrive), but never sellable.
+    # Computed by the repository at read time, never stored.
+    unsellable: int = 0
 
     @property
     def available(self) -> int:
-        return self.on_hand - self.reserved
+        """Sellable now: on_hand minus what's reserved and what's in
+        unsellable batches. Floored at 0 — on_hand can drift below the
+        batch total (an admin adjustment doesn't touch batches), and a
+        negative "available" means nothing more than "none"."""
+        return max(self.on_hand - self.reserved - self.unsellable, 0)
 
 
 @dataclass
