@@ -81,6 +81,7 @@ class CustomerStatusService:
         account = self._get_or_404(customer_id)
         account.status_history = self._user_repository.get_status_history(customer_id)
         account.addresses = self._user_repository.get_addresses(customer_id)
+        account.profile_history = self._user_repository.get_profile_history(customer_id)
         return account
 
     # --- FR-3: suspend ---

@@ -115,6 +115,7 @@ def serialize_address(address: Address) -> dict[str, Any]:
         "pincode": address.pincode,
         "lat": address.lat,
         "lng": address.lng,
+        "isDefault": address.is_default,
     }
 
 
@@ -134,6 +135,9 @@ def serialize_user_profile(profile: UserProfile) -> dict[str, Any]:
             if profile.default_address is not None
             else None
         ),
+        # Profile editing — additive, so older app builds just ignore them.
+        "email": profile.email,
+        "addresses": [serialize_address(a) for a in profile.addresses],
     }
 
 

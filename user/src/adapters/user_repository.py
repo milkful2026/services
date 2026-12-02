@@ -34,8 +34,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from adapters.retry import call_with_retry
 from domain.exceptions import (
+    AddressNotFoundError,
     CustomerNotFoundError,
+    DefaultAddressDeleteError,
     ExternalServiceUnavailableError,
+    UserNotFoundError,
 )
 from domain.models import (
     Address,
@@ -43,6 +46,9 @@ from domain.models import (
     CustomerAccount,
     CustomerPage,
     DeliverySlot,
+    ProfileChange,
+    ProfileChangeField,
+    ProfileChangeType,
     RegistrationResult,
     UserProfile,
     UserStatusHistoryEntry,
@@ -113,6 +119,20 @@ addresses_table = Table(
     # change. Nullable: existing rows, and any registration predating
     # the mobile client sending zoneId, have none.
     Column("zone_id", String(64), nullable=True),
+)
+
+# migrations/0006_user_profile_history.sql
+user_profile_history_table = Table(
+    "user_profile_history",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("user_id", String(36), ForeignKey("users.id"), nullable=False),
+    Column("field", String(16), nullable=False),
+    Column("change_type", String(16), nullable=False),
+    Column("address_id", String(36), nullable=True),
+    Column("old_value", JSON, nullable=True),
+    Column("new_value", JSON, nullable=True),
+    Column("changed_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
 user_consents_table = Table(
@@ -216,6 +236,7 @@ class SqlAlchemyUserRepository:
                 user_row, default_row = self._fetch_user_with_default_address(conn, cognito_sub)
                 if user_row is None:
                     return None
+                addresses = _load_addresses(conn, user_row.id)
         except SQLAlchemyError as exc:
             logger.error(
                 "user_repository.get_profile_by_sub failed",
@@ -232,7 +253,200 @@ class SqlAlchemyUserRepository:
             default_address_state=default_row.state if default_row else None,
             default_address_zone_id=default_row.zone_id if default_row else None,
             default_address=_row_to_address(default_row) if default_row else None,
+            email=user_row.email,
+            addresses=addresses,
         )
+
+    # --- Profile editing (from the mobile app) ---------------------------
+    #
+    # Every write locks the customer's users row first, so two edits from
+    # the app can't interleave, and records a ProfileChange snapshot in the
+    # same transaction as the change: the history can never miss or invent
+    # an edit. All resolve the customer by JWT sub only.
+
+    def _profile_write(self, op_name: str, cognito_sub: str, fn):
+        try:
+            with self._engine.begin() as conn:
+                user_row = conn.execute(
+                    select(users_table).where(users_table.c.cognito_sub == cognito_sub).with_for_update()
+                ).fetchone()
+                if user_row is None:
+                    raise UserNotFoundError("No profile found for this account")
+                return fn(conn, user_row)
+        except SQLAlchemyError as exc:
+            logger.error(
+                f"user_repository.{op_name} failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to update profile") from exc
+
+    def update_profile(
+        self, cognito_sub: str, name: str | None, email: str | None, email_set: bool
+    ) -> list[ProfileChange]:
+        """`name=None` / `email_set=False` leave that field alone. Returns
+        the changes actually made (none if the values were unchanged)."""
+
+        def _do(conn, user_row):
+            values: dict = {}
+            changes: list[ProfileChange] = []
+            if name is not None and name != user_row.name:
+                values["name"] = name
+                changes.append(_insert_history(
+                    conn, user_row.id, ProfileChangeField.NAME, ProfileChangeType.UPDATED,
+                    {"value": user_row.name}, {"value": name},
+                ))
+            if email_set and email != user_row.email:
+                values["email"] = email
+                changes.append(_insert_history(
+                    conn, user_row.id, ProfileChangeField.EMAIL, ProfileChangeType.UPDATED,
+                    {"value": user_row.email}, {"value": email},
+                ))
+            if values:
+                conn.execute(update(users_table).where(users_table.c.id == user_row.id).values(**values))
+            return changes
+
+        return self._profile_write("update_profile", cognito_sub, _do)
+
+    def add_address(self, cognito_sub: str, address: Address, make_default: bool) -> Address:
+        """Adds an address (zone_id already verified by the caller). With
+        make_default, it replaces the current default, recorded as a
+        separate DEFAULT_CHANGED entry."""
+
+        def _do(conn, user_row):
+            existing = _load_addresses(conn, user_row.id)
+            previous_default = next((a for a in existing if a.is_default), None)
+            becomes_default = make_default or previous_default is None
+            if becomes_default and previous_default is not None:
+                conn.execute(
+                    update(addresses_table)
+                    .where(addresses_table.c.id == previous_default.id)
+                    .values(is_default=False)
+                )
+            new_id = str(uuid.uuid4())
+            conn.execute(
+                addresses_table.insert().values(
+                    id=new_id,
+                    user_id=user_row.id,
+                    lines=address.lines,
+                    city=address.city,
+                    state=address.state,
+                    pincode=address.pincode,
+                    lat=address.lat,
+                    lng=address.lng,
+                    landmark=address.landmark,
+                    is_default=becomes_default,
+                    zone_id=address.zone_id,
+                )
+            )
+            added = _load_address(conn, user_row.id, new_id)
+            _insert_history(
+                conn, user_row.id, ProfileChangeField.ADDRESS, ProfileChangeType.ADDED,
+                None, address_snapshot(added), address_id=new_id,
+            )
+            if becomes_default and previous_default is not None:
+                _insert_history(
+                    conn, user_row.id, ProfileChangeField.ADDRESS, ProfileChangeType.DEFAULT_CHANGED,
+                    address_snapshot(previous_default), address_snapshot(added), address_id=new_id,
+                )
+            return added
+
+        return self._profile_write("add_address", cognito_sub, _do)
+
+    def update_address(self, cognito_sub: str, address_id: str, updated: Address) -> Address:
+        """Replaces an address's contents (zone_id already verified by the
+        caller when the location changed). Its default flag is unchanged.
+        No history row when nothing actually changed."""
+
+        def _do(conn, user_row):
+            current = _load_address(conn, user_row.id, address_id)
+            if current is None:
+                raise AddressNotFoundError("Address not found")
+            values = dict(
+                lines=updated.lines,
+                city=updated.city,
+                state=updated.state,
+                pincode=updated.pincode,
+                lat=updated.lat,
+                lng=updated.lng,
+                landmark=updated.landmark,
+                zone_id=updated.zone_id,
+            )
+            before = address_snapshot(current)
+            conn.execute(update(addresses_table).where(addresses_table.c.id == address_id).values(**values))
+            after_address = _load_address(conn, user_row.id, address_id)
+            after = address_snapshot(after_address)
+            if after != before:
+                _insert_history(
+                    conn, user_row.id, ProfileChangeField.ADDRESS, ProfileChangeType.UPDATED,
+                    before, after, address_id=address_id,
+                )
+            return after_address
+
+        return self._profile_write("update_address", cognito_sub, _do)
+
+    def delete_address(self, cognito_sub: str, address_id: str) -> Address:
+        """The default address can't be deleted (the customer always keeps
+        a delivery address): make another one the default first."""
+
+        def _do(conn, user_row):
+            current = _load_address(conn, user_row.id, address_id)
+            if current is None:
+                raise AddressNotFoundError("Address not found")
+            if current.is_default:
+                raise DefaultAddressDeleteError(
+                    "This is your default address. Make another address the default before deleting it."
+                )
+            conn.execute(addresses_table.delete().where(addresses_table.c.id == address_id))
+            _insert_history(
+                conn, user_row.id, ProfileChangeField.ADDRESS, ProfileChangeType.REMOVED,
+                address_snapshot(current), None, address_id=address_id,
+            )
+            return current
+
+        return self._profile_write("delete_address", cognito_sub, _do)
+
+    def set_default_address(self, cognito_sub: str, address_id: str) -> Address:
+        def _do(conn, user_row):
+            target = _load_address(conn, user_row.id, address_id)
+            if target is None:
+                raise AddressNotFoundError("Address not found")
+            if target.is_default:
+                return target
+            previous_default = next((a for a in _load_addresses(conn, user_row.id) if a.is_default), None)
+            conn.execute(
+                update(addresses_table)
+                .where(addresses_table.c.user_id == user_row.id)
+                .values(is_default=False)
+            )
+            conn.execute(
+                update(addresses_table).where(addresses_table.c.id == address_id).values(is_default=True)
+            )
+            new_default = _load_address(conn, user_row.id, address_id)
+            _insert_history(
+                conn, user_row.id, ProfileChangeField.ADDRESS, ProfileChangeType.DEFAULT_CHANGED,
+                address_snapshot(previous_default) if previous_default else None,
+                address_snapshot(new_default), address_id=address_id,
+            )
+            return new_default
+
+        return self._profile_write("set_default_address", cognito_sub, _do)
+
+    def get_profile_history(self, customer_id: str) -> list[ProfileChange]:
+        """Newest first."""
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(user_profile_history_table)
+                    .where(user_profile_history_table.c.user_id == customer_id)
+                    .order_by(user_profile_history_table.c.changed_at.desc(), user_profile_history_table.c.id)
+                ).fetchall()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "user_repository.get_profile_history failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to load profile history") from exc
+        return [_row_to_profile_change(r) for r in rows]
 
     def register(
         self,
@@ -746,6 +960,86 @@ def _row_to_customer_account(row, last_status_change_at) -> CustomerAccount:
         cognito_sub=row.cognito_sub,
         suspended_until=row.suspended_until,
         cognito_sync_pending=bool(row.cognito_sync_pending),
+    )
+
+
+def address_snapshot(address: Address) -> dict:
+    """The address as stored in profile history (JSON-safe)."""
+    return {
+        "lines": list(address.lines),
+        "landmark": address.landmark,
+        "city": address.city,
+        "state": address.state,
+        "pincode": address.pincode,
+        "lat": address.lat,
+        "lng": address.lng,
+        "isDefault": address.is_default,
+    }
+
+
+def _load_addresses(conn, user_id: str) -> list[Address]:
+    rows = conn.execute(
+        select(addresses_table)
+        .where(addresses_table.c.user_id == user_id)
+        .order_by(addresses_table.c.is_default.desc(), addresses_table.c.id)
+    ).fetchall()
+    return [_row_to_address(r) for r in rows]
+
+
+def _load_address(conn, user_id: str, address_id: str) -> Address | None:
+    """Scoped to the user: someone else's address id reads as missing."""
+    row = conn.execute(
+        select(addresses_table).where(
+            addresses_table.c.id == address_id, addresses_table.c.user_id == user_id
+        )
+    ).fetchone()
+    return _row_to_address(row) if row is not None else None
+
+
+def _insert_history(
+    conn,
+    user_id: str,
+    field: ProfileChangeField,
+    change_type: ProfileChangeType,
+    old_value: dict | None,
+    new_value: dict | None,
+    address_id: str | None = None,
+) -> ProfileChange:
+    change = ProfileChange(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        field=field.value,
+        change_type=change_type.value,
+        old_value=old_value,
+        new_value=new_value,
+        address_id=address_id,
+        changed_at=datetime.now(UTC),
+    )
+    conn.execute(
+        user_profile_history_table.insert().values(
+            id=change.id,
+            user_id=user_id,
+            field=change.field,
+            change_type=change.change_type,
+            address_id=address_id,
+            old_value=old_value,
+            new_value=new_value,
+            changed_at=change.changed_at,
+        )
+    )
+    return change
+
+
+def _row_to_profile_change(row) -> ProfileChange:
+    return ProfileChange(
+        id=row.id,
+        user_id=row.user_id,
+        field=row.field,
+        change_type=row.change_type,
+        old_value=row.old_value,
+        new_value=row.new_value,
+        address_id=row.address_id,
+        changed_at=row.changed_at,
     )
 
 

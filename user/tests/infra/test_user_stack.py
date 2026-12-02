@@ -49,6 +49,12 @@ def test_lambdas_exist_for_each_handler(template):
         "handlers.admin_customers.reactivate_handler.handler",
         "handlers.admin_customers.bulk_status_handler.handler",
         "handlers.suspension_sweep_handler.handler",
+        # Profile editing
+        "handlers.my_profile.update_profile_handler.handler",
+        "handlers.my_profile.add_address_handler.handler",
+        "handlers.my_profile.update_address_handler.handler",
+        "handlers.my_profile.delete_address_handler.handler",
+        "handlers.my_profile.set_default_address_handler.handler",
     }
 
 
@@ -71,19 +77,28 @@ _ADMIN_CUSTOMER_ROUTE_KEYS = {
 
 def test_public_routes_have_jwt_authorizer_attached(template):
     routes = template.find_resources("AWS::ApiGatewayV2::Route")
-    assert len(routes) == 10
+    assert len(routes) == 15  # 10 + 5 profile-editing routes
     public_routes = {
         k: v
         for k, v in routes.items()
         if v["Properties"]["RouteKey"] != "GET /v1/internal/users/address-state"
         and v["Properties"]["RouteKey"] not in _ADMIN_CUSTOMER_ROUTE_KEYS
     }
-    assert len(public_routes) == 3
+    assert len(public_routes) == 8
     for props in public_routes.values():
         assert props["Properties"].get("AuthorizerId") is not None
 
     route_keys = {props["Properties"]["RouteKey"] for props in public_routes.values()}
-    assert route_keys == {"POST /users/register", "GET /delivery/slots", "GET /users/me"}
+    assert route_keys == {
+        "POST /users/register",
+        "GET /delivery/slots",
+        "GET /users/me",
+        "PATCH /users/me",
+        "POST /users/me/addresses",
+        "PATCH /users/me/addresses/{id}",
+        "DELETE /users/me/addresses/{id}",
+        "POST /users/me/addresses/{id}/default",
+    }
 
 
 def test_admin_customer_routes_have_a_lambda_authorizer_attached(template):

@@ -10,6 +10,7 @@ from domain.models import (
     CustomerAccount,
     CustomerPage,
     DeliverySlot,
+    ProfileChange,
     RegistrationResult,
     ServiceabilityResult,
     UserProfile,
@@ -96,6 +97,27 @@ class UserRepositoryPort(Protocol):
     def get_addresses(self, customer_id: str) -> list[Address]:
         """Every saved address for the customer, default first."""
         ...
+
+    def get_profile_history(self, customer_id: str) -> list[ProfileChange]:
+        """Profile changes made from the app, newest first."""
+        ...
+
+    # --- Profile editing: each records a ProfileChange in the same
+    # transaction; all resolve the customer by JWT sub.
+
+    def update_profile(
+        self, cognito_sub: str, name: str | None, email: str | None, email_set: bool
+    ) -> list[ProfileChange]: ...
+
+    def add_address(self, cognito_sub: str, address: Address, make_default: bool) -> Address: ...
+
+    def update_address(self, cognito_sub: str, address_id: str, updated: Address) -> Address: ...
+
+    def delete_address(self, cognito_sub: str, address_id: str) -> Address:
+        """Raises DefaultAddressDeleteError for the default address."""
+        ...
+
+    def set_default_address(self, cognito_sub: str, address_id: str) -> Address: ...
 
     def update_customer_status(
         self,

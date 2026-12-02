@@ -36,12 +36,24 @@ load_env_file(Path(os.environ.get("ENV_LOCAL_PATH", str(_SERVICE_DIR / ".env.loc
 import handlers.delivery_slots_handler as delivery_slots_handler  # noqa: E402
 import handlers.get_me_handler as get_me_handler  # noqa: E402
 import handlers.internal_address_state_handler as internal_address_state_handler  # noqa: E402
+import handlers.my_profile.add_address_handler as add_address_handler  # noqa: E402
+import handlers.my_profile.delete_address_handler as delete_address_handler  # noqa: E402
+import handlers.my_profile.set_default_address_handler as set_default_address_handler  # noqa: E402
+import handlers.my_profile.update_address_handler as update_address_handler  # noqa: E402
+import handlers.my_profile.update_profile_handler as update_profile_handler  # noqa: E402
 import handlers.register_handler as register_handler  # noqa: E402
 
 ROUTES = {
     ("POST", "/users/register"): register_handler.handler,
     ("GET", "/delivery/slots"): delivery_slots_handler.handler,
     ("GET", "/users/me"): get_me_handler.handler,
+    # Profile editing from the mobile app (each change is snapshotted to
+    # user_profile_history for the portal's Profile History).
+    ("PATCH", "/users/me"): update_profile_handler.handler,
+    ("POST", "/users/me/addresses"): add_address_handler.handler,
+    ("PATCH", "/users/me/addresses/{id}"): update_address_handler.handler,
+    ("DELETE", "/users/me/addresses/{id}"): delete_address_handler.handler,
+    ("POST", "/users/me/addresses/{id}/default"): set_default_address_handler.handler,
     ("GET", "/v1/internal/users/address-state"): internal_address_state_handler.handler,
 }
 
