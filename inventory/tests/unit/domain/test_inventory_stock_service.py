@@ -20,6 +20,14 @@ from domain.models import (
 )
 
 
+# Relative to today, not fixed calendar dates: receive() rejects expiry and
+# availableFrom dates in the past, so a hard-coded "future" date silently
+# turns into a failing (or wrongly passing) test once the calendar passes it.
+_TODAY = datetime.now(UTC).date()
+_FUTURE_EXPIRY = _TODAY + timedelta(days=60)
+_FUTURE_AVAILABLE_FROM = _TODAY + timedelta(days=7)
+
+
 class FakeRepository:
     def __init__(self, stock: Stock, next_batch: StockBatch | None = None):
         self.stock = stock
@@ -152,14 +160,14 @@ def test_receive_rejects_non_positive_quantity(publisher):
     service = _service(repo, publisher)
 
     with pytest.raises(ValidationError):
-        service.receive("p1", 0, date(2026, 12, 25), "admin-1", None)
+        service.receive("p1", 0, _FUTURE_EXPIRY, "admin-1", None)
 
 
 def test_receive_rejects_past_expiry_date(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="expiryDate"):
         service.receive("p1", 5, date(2020, 1, 1), "admin-1", None)
 
 
@@ -167,8 +175,8 @@ def test_receive_rejects_past_available_from(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    with pytest.raises(ValidationError):
-        service.receive("p1", 5, date(2026, 12, 25), "admin-1", None, date(2020, 1, 1))
+    with pytest.raises(ValidationError, match="availableFrom"):
+        service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None, date(2020, 1, 1))
 
 
 def test_receive_with_no_available_from_defaults_to_available_now(publisher):
@@ -180,7 +188,7 @@ def test_receive_with_no_available_from_defaults_to_available_now(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    batch, _stock, _audit = service.receive("p1", 5, date(2026, 12, 25), "admin-1", None)
+    batch, _stock, _audit = service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None)
 
     assert batch.available_from is None
 
@@ -190,10 +198,10 @@ def test_receive_can_schedule_a_future_available_from(publisher):
     service = _service(repo, publisher)
 
     batch, _stock, _audit = service.receive(
-        "p1", 5, date(2026, 12, 25), "admin-1", None, date(2026, 11, 1)
+        "p1", 5, _FUTURE_EXPIRY, "admin-1", None, _FUTURE_AVAILABLE_FROM
     )
 
-    assert batch.available_from == date(2026, 11, 1)
+    assert batch.available_from == _FUTURE_AVAILABLE_FROM
 
 
 # --- FR-6 publish decisions ----------------------------------------------
@@ -321,7 +329,7 @@ def test_receive_publishes_stock_changed(publisher):
     repo = FakeRepository(stock)
     service = _service(repo, publisher)
 
-    service.receive("p1", 5, date(2026, 12, 25), "admin-1", None)
+    service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None)
 
     assert len(publisher.stock_changed) == 1
 
