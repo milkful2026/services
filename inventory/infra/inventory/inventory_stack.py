@@ -442,6 +442,7 @@ class InventoryStack(Stack):
         for path, method, integration_id in (
             ("/v1/inventory", apigwv2.HttpMethod.PATCH, "AdjustIntegration"),
             ("/v1/inventory/receive", apigwv2.HttpMethod.POST, "ReceiveIntegration"),
+            ("/v1/inventory/{productId}/selling", apigwv2.HttpMethod.PATCH, "SellingIntegration"),
             ("/v1/inventory/{productId}/batches", apigwv2.HttpMethod.GET, "BatchesIntegration"),
             ("/v1/inventory", apigwv2.HttpMethod.GET, "ListIntegration"),
             ("/v1/inventory/{productId}/audit-log", apigwv2.HttpMethod.GET, "AuditLogIntegration"),

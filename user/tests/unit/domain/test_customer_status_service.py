@@ -17,6 +17,7 @@ class FakeCustomerRepository:
     def __init__(self, accounts: list[CustomerAccount] | None = None):
         self.accounts = {a.id: a for a in (accounts or [])}
         self.history: dict[str, list] = {}
+        self.addresses: dict[str, list] = {}
         self.correlation_id = ""
         self.update_calls: list[dict] = []
         self.pending_calls: list[tuple] = []
@@ -35,6 +36,9 @@ class FakeCustomerRepository:
 
     def get_status_history(self, customer_id):
         return self.history.get(customer_id, [])
+
+    def get_addresses(self, customer_id):
+        return self.addresses.get(customer_id, [])
 
     def update_customer_status(
         self,
@@ -445,6 +449,15 @@ def test_get_customer_detail_populates_history():
 
     result = service.get_customer_detail("cust-1")
     assert result.status_history == ["fake-history-entry"]
+
+
+def test_get_customer_detail_includes_addresses():
+    account = _account()
+    service, repo, _ = _service([account])
+    repo.addresses["cust-1"] = ["fake-address"]
+
+    result = service.get_customer_detail("cust-1")
+    assert result.addresses == ["fake-address"]
 
 
 # --- FR-7: suspension sweep ---

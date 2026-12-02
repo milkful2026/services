@@ -553,6 +553,24 @@ class SqlAlchemyUserRepository:
             for row in rows
         ]
 
+    def get_addresses(self, customer_id: str) -> list[Address]:
+        """Every saved address for the customer, default first (then by id,
+        for a stable order)."""
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(addresses_table)
+                    .where(addresses_table.c.user_id == customer_id)
+                    .order_by(addresses_table.c.is_default.desc(), addresses_table.c.id)
+                ).fetchall()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "user_repository.get_addresses failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to load addresses") from exc
+        return [_row_to_address(row) for row in rows]
+
     def update_customer_status(
         self,
         customer_id: str,

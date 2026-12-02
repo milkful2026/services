@@ -20,6 +20,14 @@ from domain.models import (
 )
 
 
+# Relative to today, not fixed calendar dates: receive() rejects expiry and
+# availableFrom dates in the past, so a hard-coded "future" date silently
+# turns into a failing (or wrongly passing) test once the calendar passes it.
+_TODAY = datetime.now(UTC).date()
+_FUTURE_EXPIRY = _TODAY + timedelta(days=60)
+_FUTURE_AVAILABLE_FROM = _TODAY + timedelta(days=7)
+
+
 class FakeRepository:
     def __init__(self, stock: Stock, next_batch: StockBatch | None = None):
         self.stock = stock
@@ -52,6 +60,16 @@ class FakeRepository:
 
     def sweep_expired_reservations(self, limit=100):
         return [self.release_result] if self.release_result else []
+
+    def set_selling_enabled(self, product_id, enabled, admin_id, reason):
+        if self.stock.selling_enabled == enabled:
+            return self.stock, None
+        self.stock.selling_enabled = enabled
+        return self.stock, AuditLogEntry(
+            id="audit-sell", product_id=product_id, admin_id=admin_id,
+            previous_quantity=self.stock.on_hand, new_quantity=self.stock.on_hand,
+            adjustment=0, reason=reason,
+        )
 
     def adjust(self, product_id, admin_id, adjustment, reason):
         self.stock.on_hand += adjustment
@@ -142,14 +160,14 @@ def test_receive_rejects_non_positive_quantity(publisher):
     service = _service(repo, publisher)
 
     with pytest.raises(ValidationError):
-        service.receive("p1", 0, date(2026, 12, 25), "admin-1", None)
+        service.receive("p1", 0, _FUTURE_EXPIRY, "admin-1", None)
 
 
 def test_receive_rejects_past_expiry_date(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="expiryDate"):
         service.receive("p1", 5, date(2020, 1, 1), "admin-1", None)
 
 
@@ -157,8 +175,8 @@ def test_receive_rejects_past_available_from(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    with pytest.raises(ValidationError):
-        service.receive("p1", 5, date(2026, 12, 25), "admin-1", None, date(2020, 1, 1))
+    with pytest.raises(ValidationError, match="availableFrom"):
+        service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None, date(2020, 1, 1))
 
 
 def test_receive_with_no_available_from_defaults_to_available_now(publisher):
@@ -170,7 +188,7 @@ def test_receive_with_no_available_from_defaults_to_available_now(publisher):
     repo = FakeRepository(Stock("p1", on_hand=10, reserved=0, low_stock_threshold=5))
     service = _service(repo, publisher)
 
-    batch, _stock, _audit = service.receive("p1", 5, date(2026, 12, 25), "admin-1", None)
+    batch, _stock, _audit = service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None)
 
     assert batch.available_from is None
 
@@ -180,10 +198,10 @@ def test_receive_can_schedule_a_future_available_from(publisher):
     service = _service(repo, publisher)
 
     batch, _stock, _audit = service.receive(
-        "p1", 5, date(2026, 12, 25), "admin-1", None, date(2026, 11, 1)
+        "p1", 5, _FUTURE_EXPIRY, "admin-1", None, _FUTURE_AVAILABLE_FROM
     )
 
-    assert batch.available_from == date(2026, 11, 1)
+    assert batch.available_from == _FUTURE_AVAILABLE_FROM
 
 
 # --- FR-6 publish decisions ----------------------------------------------
@@ -311,7 +329,7 @@ def test_receive_publishes_stock_changed(publisher):
     repo = FakeRepository(stock)
     service = _service(repo, publisher)
 
-    service.receive("p1", 5, date(2026, 12, 25), "admin-1", None)
+    service.receive("p1", 5, _FUTURE_EXPIRY, "admin-1", None)
 
     assert len(publisher.stock_changed) == 1
 
@@ -338,3 +356,46 @@ def test_run_ttl_sweep_publishes_for_each_released_reservation(publisher):
 
     assert len(released) == 1
     assert len(publisher.stock_changed) == 1
+
+
+# --- Selling switch ----------------------------------------------------------
+
+
+def test_selling_off_publishes_out_of_stock_without_low_stock_alert():
+    # on_hand 50 is well above the threshold, so this is the "stock would
+    # look like it crashed to zero" case: LowStock must not fire.
+    repo = FakeRepository(Stock(product_id="p1", on_hand=50, reserved=0, low_stock_threshold=10))
+    publisher = FakePublisher()
+
+    summary, audit_entry = _service(repo, publisher).set_selling_enabled("p1", False, "admin-1", "Recall")
+
+    assert summary.stock_state.value == "OUT_OF_STOCK"
+    assert summary.available == 0
+    assert summary.on_hand == 50
+    assert summary.selling_enabled is False
+    assert audit_entry is not None
+    assert [s.stock_state.value for s in publisher.stock_changed] == ["OUT_OF_STOCK"]
+    assert publisher.stock_changed[0].available == 0
+    assert publisher.low_stock == []
+
+
+def test_selling_back_on_publishes_in_stock():
+    repo = FakeRepository(
+        Stock(product_id="p1", on_hand=50, reserved=5, low_stock_threshold=10, selling_enabled=False)
+    )
+    publisher = FakePublisher()
+
+    summary, _ = _service(repo, publisher).set_selling_enabled("p1", True, "admin-1", None)
+
+    assert summary.stock_state.value == "IN_STOCK"
+    assert [s.available for s in publisher.stock_changed] == [45]
+
+
+def test_selling_switch_no_op_publishes_nothing():
+    repo = FakeRepository(Stock(product_id="p1", on_hand=50, reserved=0, low_stock_threshold=10))
+    publisher = FakePublisher()
+
+    _, audit_entry = _service(repo, publisher).set_selling_enabled("p1", True, "admin-1", None)
+
+    assert audit_entry is None
+    assert publisher.stock_changed == []

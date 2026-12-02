@@ -34,6 +34,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -46,6 +47,7 @@ from sqlalchemy import (
     func,
     select,
 )
+from sqlalchemy import true as sa_true
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
@@ -78,6 +80,8 @@ stock_table = Table(
     Column("on_hand", Integer, nullable=False, default=0),
     Column("reserved", Integer, nullable=False, default=0),
     Column("low_stock_threshold", Integer, nullable=False, default=10),
+    # migrations/0004_stock_selling_enabled.sql
+    Column("selling_enabled", Boolean, nullable=False, default=True, server_default=sa_true()),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column(
         "updated_at",
@@ -580,6 +584,46 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
                 stock.on_hand = new_on_hand
                 return stock, audit_entry
 
+    # --- Selling switch ---------------------------------------------------
+
+    def set_selling_enabled(
+        self, product_id: str, enabled: bool, admin_id: str, reason: str | None
+    ) -> tuple[Stock, AuditLogEntry | None]:
+        """Row-locked like adjust(), so it can't interleave with a
+        reservation. Returns (stock, None) when already in that state."""
+        with self._db_operation("set_selling_enabled", "Failed to update selling status"):
+            with self._engine.begin() as conn:
+                stock_row = conn.execute(
+                    select(stock_table)
+                    .where(stock_table.c.product_id == product_id)
+                    .with_for_update()
+                ).fetchone()
+                if stock_row is None:
+                    raise ProductNotFoundError(f"Unknown product {product_id!r}")
+                stock = _row_to_stock(stock_row)
+                if stock.selling_enabled == enabled:
+                    return stock, None
+
+                conn.execute(
+                    stock_table.update()
+                    .where(stock_table.c.product_id == product_id)
+                    .values(selling_enabled=enabled, updated_at=func.now())
+                )
+                # Quantities don't change; the audit row records who switched
+                # selling and why, in the same trail as adjustments.
+                note = "Selling turned on" if enabled else "Selling turned off"
+                audit_entry = self._insert_audit_row(
+                    conn,
+                    product_id=product_id,
+                    admin_id=admin_id,
+                    previous_quantity=stock.on_hand,
+                    new_quantity=stock.on_hand,
+                    adjustment=0,
+                    reason=f"{note}: {reason}" if reason else note,
+                )
+                stock.selling_enabled = enabled
+                return stock, audit_entry
+
     # --- MA-150 FR-1: receive -------------------------------------------
 
     def receive_stock(
@@ -766,7 +810,11 @@ def _aware(dt: datetime) -> datetime:
 
 
 def _to_summary(stock: Stock, next_available_from: date | None) -> StockSummary:
-    if stock.available > 0:
+    if not stock.selling_enabled:
+        # Switched off: plain out of stock, never "available from <date>".
+        state = StockState.OUT_OF_STOCK
+        available_from = None
+    elif stock.available > 0:
         state = StockState.IN_STOCK
         available_from = None
     elif next_available_from is not None:
@@ -783,6 +831,7 @@ def _to_summary(stock: Stock, next_available_from: date | None) -> StockSummary:
         low_stock_threshold=stock.low_stock_threshold,
         stock_state=state,
         available_from=available_from,
+        selling_enabled=stock.selling_enabled,
     )
 
 
@@ -792,6 +841,7 @@ def _row_to_stock(row) -> Stock:
         on_hand=int(row.on_hand),
         reserved=int(row.reserved),
         low_stock_threshold=int(row.low_stock_threshold),
+        selling_enabled=bool(row.selling_enabled),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )

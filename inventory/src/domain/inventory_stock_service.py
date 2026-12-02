@@ -151,6 +151,22 @@ class InventoryStockService:
         self._publish_after_change(product_id, available_delta=adjustment)
         return stock, audit_entry
 
+    # --- Selling switch ----------------------------------------------------
+
+    def set_selling_enabled(
+        self, product_id: str, enabled: bool, admin_id: str, reason: str | None
+    ) -> tuple[StockSummary, AuditLogEntry | None]:
+        """Turns selling on/off for one product. Off makes it behave exactly
+        like zero stock (OUT_OF_STOCK, reservations refused) while keeping
+        on_hand/reserved as they are. Publishes StockChanged so Catalog and
+        the mobile app update. A no-op change (already in that state)
+        writes no audit row. LowStock is deliberately not raised: switching
+        selling off isn't stock running low."""
+        stock, audit_entry = self._repository.set_selling_enabled(product_id, enabled, admin_id, reason)
+        if audit_entry is not None:
+            self._publish_after_change(product_id, available_delta=0)
+        return self._load_summary(product_id), audit_entry
+
     # --- MA-150 FR-1: receive ---------------------------------------------
 
     def receive(
@@ -230,7 +246,11 @@ class InventoryStockService:
 
 
 def _summarize(stock: Stock, next_batch) -> StockSummary:
-    if stock.available > 0:
+    if not stock.selling_enabled:
+        # Switched off: plain out of stock, never "available from <date>".
+        state = StockState.OUT_OF_STOCK
+        available_from = None
+    elif stock.available > 0:
         state = StockState.IN_STOCK
         available_from = None
     elif next_batch is not None:
@@ -247,4 +267,5 @@ def _summarize(stock: Stock, next_batch) -> StockSummary:
         low_stock_threshold=stock.low_stock_threshold,
         stock_state=state,
         available_from=available_from,
+        selling_enabled=stock.selling_enabled,
     )

@@ -63,9 +63,18 @@ class Stock:
     low_stock_threshold: int
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Admin's per-product selling switch. Off = treated exactly like zero
+    # stock (see `available`), without touching on_hand/reserved.
+    selling_enabled: bool = True
 
     @property
     def available(self) -> int:
+        """Sellable quantity. 0 while selling is switched off, so every
+        consumer of `available` (checkout reservations, stock state, the
+        StockChanged event Catalog and the mobile app read) sees the
+        product as out of stock."""
+        if not self.selling_enabled:
+            return 0
         return self.on_hand - self.reserved
 
 
@@ -104,6 +113,7 @@ class StockSummary:
     low_stock_threshold: int
     stock_state: StockState
     available_from: date | None = None
+    selling_enabled: bool = True
 
 
 # --- MA-119 (admin manual adjustment & audit trail) / MA-150 (receive) ----
