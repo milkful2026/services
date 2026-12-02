@@ -83,6 +83,12 @@ class StockRepositoryPort(Protocol):
         concurrently with itself (SKIP LOCKED)."""
         ...
 
+    def set_selling_enabled(
+        self, product_id: str, enabled: bool, admin_id: str, reason: str | None
+    ) -> tuple[Stock, AuditLogEntry | None]:
+        """Switches selling on/off; (stock, None) when unchanged."""
+        ...
+
     def adjust(
         self, product_id: str, admin_id: str, adjustment: int, reason: str | None
     ) -> tuple[Stock, AuditLogEntry]:

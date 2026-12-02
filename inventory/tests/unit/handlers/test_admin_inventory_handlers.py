@@ -42,6 +42,8 @@ class FakeService:
         self.list_result: Page | None = None
         self.audit_result: Page | None = None
         self.audit_raises = None
+        self.selling_calls: list[tuple] = []
+        self.selling_result = None
 
     def adjust(self, product_id, admin_id, adjustment, reason):
         self.adjust_calls.append((product_id, admin_id, adjustment, reason))
@@ -61,6 +63,10 @@ class FakeService:
 
     def list_stock(self, status_filter, page, page_size):
         return self.list_result
+
+    def set_selling_enabled(self, product_id, enabled, admin_id, reason):
+        self.selling_calls.append((product_id, enabled, admin_id, reason))
+        return self.selling_result
 
     def get_audit_log(self, product_id, page, page_size):
         if self.audit_raises:
@@ -313,3 +319,45 @@ def test_get_audit_log_unknown_product_returns_404(client, fake_service):
     response = client.get("/v1/inventory/unknown/audit-log", headers=OPS_HEADERS)
 
     assert response.status_code == 404
+
+
+# --- Selling switch --------------------------------------------------------
+
+
+def test_selling_off_returns_out_of_stock_item_and_audit(client, fake_service):
+    from domain.models import StockState, StockSummary
+
+    fake_service.selling_result = (
+        StockSummary(
+            product_id="p1", on_hand=10, reserved=0, available=0, low_stock_threshold=5,
+            stock_state=StockState.OUT_OF_STOCK, selling_enabled=False,
+        ),
+        _audit_entry(adjustment=0, previous_quantity=10, new_quantity=10, reason="Selling turned off: recall"),
+    )
+
+    response = client.patch(
+        "/v1/inventory/p1/selling", json={"enabled": False, "reason": "recall"}, headers=OPS_HEADERS
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["item"]["sellingEnabled"] is False
+    assert data["item"]["stockState"] == "OUT_OF_STOCK"
+    assert data["item"]["available"] == 0
+    assert data["auditEntry"]["reason"] == "Selling turned off: recall"
+    # The actor comes from the authorizer context, never the request body.
+    assert fake_service.selling_calls == [("p1", False, "admin-1", "recall")]
+
+
+def test_selling_switch_without_inventory_page_is_403(client, fake_service):
+    response = client.patch("/v1/inventory/p1/selling", json={"enabled": False}, headers=NON_OPS_HEADERS)
+
+    assert response.status_code == 403
+    assert fake_service.selling_calls == []
+
+
+def test_selling_switch_requires_enabled_flag(client, fake_service):
+    response = client.patch("/v1/inventory/p1/selling", json={}, headers=OPS_HEADERS)
+
+    assert response.status_code in (400, 422)
+    assert fake_service.selling_calls == []

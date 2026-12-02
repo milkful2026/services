@@ -53,6 +53,16 @@ class FakeRepository:
     def sweep_expired_reservations(self, limit=100):
         return [self.release_result] if self.release_result else []
 
+    def set_selling_enabled(self, product_id, enabled, admin_id, reason):
+        if self.stock.selling_enabled == enabled:
+            return self.stock, None
+        self.stock.selling_enabled = enabled
+        return self.stock, AuditLogEntry(
+            id="audit-sell", product_id=product_id, admin_id=admin_id,
+            previous_quantity=self.stock.on_hand, new_quantity=self.stock.on_hand,
+            adjustment=0, reason=reason,
+        )
+
     def adjust(self, product_id, admin_id, adjustment, reason):
         self.stock.on_hand += adjustment
         return self.stock, AuditLogEntry(
@@ -338,3 +348,46 @@ def test_run_ttl_sweep_publishes_for_each_released_reservation(publisher):
 
     assert len(released) == 1
     assert len(publisher.stock_changed) == 1
+
+
+# --- Selling switch ----------------------------------------------------------
+
+
+def test_selling_off_publishes_out_of_stock_without_low_stock_alert():
+    # on_hand 50 is well above the threshold, so this is the "stock would
+    # look like it crashed to zero" case: LowStock must not fire.
+    repo = FakeRepository(Stock(product_id="p1", on_hand=50, reserved=0, low_stock_threshold=10))
+    publisher = FakePublisher()
+
+    summary, audit_entry = _service(repo, publisher).set_selling_enabled("p1", False, "admin-1", "Recall")
+
+    assert summary.stock_state.value == "OUT_OF_STOCK"
+    assert summary.available == 0
+    assert summary.on_hand == 50
+    assert summary.selling_enabled is False
+    assert audit_entry is not None
+    assert [s.stock_state.value for s in publisher.stock_changed] == ["OUT_OF_STOCK"]
+    assert publisher.stock_changed[0].available == 0
+    assert publisher.low_stock == []
+
+
+def test_selling_back_on_publishes_in_stock():
+    repo = FakeRepository(
+        Stock(product_id="p1", on_hand=50, reserved=5, low_stock_threshold=10, selling_enabled=False)
+    )
+    publisher = FakePublisher()
+
+    summary, _ = _service(repo, publisher).set_selling_enabled("p1", True, "admin-1", None)
+
+    assert summary.stock_state.value == "IN_STOCK"
+    assert [s.available for s in publisher.stock_changed] == [45]
+
+
+def test_selling_switch_no_op_publishes_nothing():
+    repo = FakeRepository(Stock(product_id="p1", on_hand=50, reserved=0, low_stock_threshold=10))
+    publisher = FakePublisher()
+
+    _, audit_entry = _service(repo, publisher).set_selling_enabled("p1", True, "admin-1", None)
+
+    assert audit_entry is None
+    assert publisher.stock_changed == []

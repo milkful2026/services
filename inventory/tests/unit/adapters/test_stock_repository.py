@@ -489,3 +489,68 @@ def test_get_audit_log_includes_receive_originated_rows(repo, stock_engine):
 def test_get_audit_log_unknown_product_raises_not_found(repo):
     with pytest.raises(ProductNotFoundError):
         repo.get_audit_log("unknown", page=1, page_size=50)
+
+
+# --- Selling switch --------------------------------------------------------
+
+
+def test_selling_off_reads_as_zero_available_and_out_of_stock(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=2)
+    # A scheduled batch would normally make it AVAILABLE_FROM; off wins.
+    seed_batch(stock_engine, "p1", quantity=5, available_from=date(2099, 1, 1))
+
+    stock, audit_entry = repo.set_selling_enabled("p1", False, "admin-1", "Quality issue")
+
+    assert stock.selling_enabled is False
+    assert (stock.on_hand, stock.reserved, stock.available) == (10, 2, 0)  # quantities kept
+    assert audit_entry.adjustment == 0
+    assert audit_entry.reason == "Selling turned off: Quality issue"
+    page = repo.list_stock(None, 1, 50)
+    summary = next(s for s in page.items if s.product_id == "p1")
+    assert summary.stock_state == StockState.OUT_OF_STOCK
+    assert summary.available_from is None
+    assert summary.selling_enabled is False
+
+
+def test_selling_off_refuses_new_reservations(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=0)
+    repo.set_selling_enabled("p1", False, "admin-1", None)
+
+    with pytest.raises(InsufficientStockError):
+        repo.reserve("p1", "order-1", 1, ttl_seconds=900)
+
+
+def test_selling_back_on_restores_real_availability(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=3)
+    repo.set_selling_enabled("p1", False, "admin-1", None)
+
+    stock, audit_entry = repo.set_selling_enabled("p1", True, "admin-1", None)
+
+    assert stock.available == 7
+    assert audit_entry.reason == "Selling turned on"
+    reservation, _ = repo.reserve("p1", "order-1", 2, ttl_seconds=900)
+    assert reservation.quantity == 2
+
+
+def test_selling_switch_to_current_state_is_a_no_op(repo, stock_engine):
+    seed_stock(stock_engine, "p1", on_hand=10)
+
+    stock, audit_entry = repo.set_selling_enabled("p1", True, "admin-1", None)
+
+    assert audit_entry is None
+    assert stock.selling_enabled is True
+
+
+def test_selling_switch_unknown_product_raises_not_found(repo):
+    with pytest.raises(ProductNotFoundError):
+        repo.set_selling_enabled("unknown", False, "admin-1", None)
+
+
+def test_adjust_still_works_while_selling_is_off(repo, stock_engine):
+    # Stock corrections use the real on_hand/reserved, not the sellable 0.
+    seed_stock(stock_engine, "p1", on_hand=10, reserved=4)
+    repo.set_selling_enabled("p1", False, "admin-1", None)
+
+    stock, _ = repo.adjust("p1", "admin-1", -5, "count correction")
+
+    assert (stock.on_hand, stock.reserved) == (5, 4)

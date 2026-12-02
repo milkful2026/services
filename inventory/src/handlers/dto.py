@@ -49,6 +49,11 @@ class AdjustRequest(BaseModel):
     reason: str | None = None
 
 
+class SellingRequest(BaseModel):
+    enabled: bool
+    reason: str | None = None
+
+
 class ReceiveRequest(BaseModel):
     productId: str  # noqa: N815
     quantity: int
@@ -78,6 +83,7 @@ def serialize_summary(summary: StockSummary) -> dict[str, Any]:
         "lowStockThreshold": summary.low_stock_threshold,
         "stockState": summary.stock_state.value,
         "availableFrom": summary.available_from.isoformat() if summary.available_from else None,
+        "sellingEnabled": summary.selling_enabled,
     }
 
 
@@ -100,6 +106,7 @@ def serialize_stock(stock: Stock) -> dict[str, Any]:
         "reserved": stock.reserved,
         "available": stock.available,
         "lowStockThreshold": stock.low_stock_threshold,
+        "sellingEnabled": stock.selling_enabled,
     }
 
 

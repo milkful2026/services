@@ -22,6 +22,7 @@ from handlers.dependencies import get_inventory_stock_service
 from handlers.dto import (
     AdjustRequest,
     ReceiveRequest,
+    SellingRequest,
     serialize_audit_entry,
     serialize_batch,
     serialize_page,
@@ -44,6 +45,26 @@ def adjust_inventory(
     )
     return success_envelope(
         {"stock": serialize_stock(stock), "auditEntry": serialize_audit_entry(audit_entry)}
+    )
+
+
+@router.patch("/inventory/{product_id}/selling")
+def set_selling(
+    product_id: str,
+    body: SellingRequest,
+    admin: dict = Depends(require_inventory_page),
+    service: InventoryStockService = Depends(get_inventory_stock_service),
+):
+    """Selling on/off. Off = shown and treated as out of stock everywhere
+    (portal, Catalog, mobile app, checkout) until turned back on."""
+    summary, audit_entry = service.set_selling_enabled(
+        product_id, body.enabled, admin["adminId"], body.reason
+    )
+    return success_envelope(
+        {
+            "item": serialize_summary(summary),
+            "auditEntry": serialize_audit_entry(audit_entry) if audit_entry else None,
+        }
     )
 
 

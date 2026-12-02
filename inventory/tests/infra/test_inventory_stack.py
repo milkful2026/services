@@ -50,6 +50,7 @@ def test_public_route_exists_and_internal_route_does_not(template):
         # MA-119/MA-150 admin routes — see module docstring point 6.
         "PATCH /v1/inventory",
         "POST /v1/inventory/receive",
+        "PATCH /v1/inventory/{productId}/selling",
         "GET /v1/inventory/{productId}/batches",
         "GET /v1/inventory",
         "GET /v1/inventory/{productId}/audit-log",
@@ -75,6 +76,7 @@ def test_admin_routes_use_the_lambda_authorizer(template):
     admin_route_keys = {
         "PATCH /v1/inventory",
         "POST /v1/inventory/receive",
+        "PATCH /v1/inventory/{productId}/selling",
         "GET /v1/inventory/{productId}/batches",
         "GET /v1/inventory",
         "GET /v1/inventory/{productId}/audit-log",
