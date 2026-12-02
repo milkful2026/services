@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     # installed in every environment that just wants to preview usage.
     sys.path.insert(0, "src")
     from adapters.admin_user_repository import SqlAlchemyAdminUserRepository
-    from domain.admin_models import AdminRole, AdminStatus, AdminUser
+    from domain.admin_models import SUPER_ADMIN_ROLE, AdminStatus, AdminUser
     from sqlalchemy import create_engine
 
     engine = create_engine(args.database_url)
@@ -128,12 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Cognito admin_create_user failed: {exc}")
         return 1
 
-    try:
-        client.admin_add_user_to_group(UserPoolId=args.admin_pool_id, Username=email, GroupName="SuperAdmin")
-    except ClientError as exc:
-        print(f"ERROR: failed to add user to SuperAdmin group, compensating (deleting Cognito user): {exc}")
-        client.admin_delete_user(UserPoolId=args.admin_pool_id, Username=email)
-        return 1
+    # No Cognito group: roles live only in Aurora's admin_user_role table
+    # (migration 0003 seeds the SuperAdmin role this row is linked to).
 
     if args.set_password:
         try:
@@ -155,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
                 cognito_sub=cognito_sub,
                 name=name,
                 email=email,
-                role=AdminRole.SUPER_ADMIN,
+                roles=[SUPER_ADMIN_ROLE],
                 status=initial_status,
                 ip_allowlist=[],
                 max_concurrent_sessions=None,

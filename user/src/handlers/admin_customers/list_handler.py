@@ -7,7 +7,7 @@ import uuid
 
 from config.env import get_settings
 from domain.exceptions import UserServiceError
-from handlers.admin_context import get_caller_admin
+from handlers.admin_context import CUSTOMER_ACCOUNTS_PAGE, get_caller_admin
 from handlers.admin_customers.composition import build_customer_status_service
 from handlers.admin_customers.dto import serialize_customer_page
 from handlers.dto import error_response, success_response
@@ -32,7 +32,7 @@ def handler(event: dict, context) -> dict:
     deps["service"].set_correlation_id(correlation_id)
 
     try:
-        get_caller_admin(event)
+        get_caller_admin(event, required_page=CUSTOMER_ACCOUNTS_PAGE)
     except UserServiceError as exc:
         return error_response(exc)
 

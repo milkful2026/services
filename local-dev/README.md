@@ -352,8 +352,8 @@ in `Pending`/`FORCE_CHANGE_PASSWORD` with no activation path:
 cd identity-auth
 AWS_ENDPOINT_URL=http://localhost:5000 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \
 python scripts/bootstrap_super_admin.py \
-  --email superadmin@milkful.test \
-  --name "Local Super Admin" \
+  --email superadmin@freshoza.in \
+  --name "Super Admin" \
   --admin-pool-id <IDENTITY_AUTH_ADMIN_COGNITO_USER_POOL_ID from .env.local> \
   --database-url postgresql+psycopg2://milkful:milkful@localhost:5432/milkful_identity_auth \
   --region us-east-1 \
@@ -366,7 +366,7 @@ Then, verified end-to-end against the real stack while building this:
 ```bash
 # 1. Login (password step)
 curl -X POST localhost:8001/v1/admin/auth/login \
-  -d '{"email": "superadmin@milkful.test", "password": "Passw0rd!"}'
+  -d '{"email": "superadmin@freshoza.in", "password": "Passw0rd!"}'
 # -> challengeToken, expiresIn
 
 # 2. 2FA verify — local code is always 123456
@@ -377,7 +377,7 @@ curl -X POST localhost:8001/v1/admin/auth/2fa/verify \
 # 3. Admin CRUD — every /v1/admin/users* route needs the access token
 curl localhost:8001/v1/admin/users -H "Authorization: Bearer <accessToken>"
 curl -X POST localhost:8001/v1/admin/users -H "Authorization: Bearer <accessToken>" \
-  -d '{"name": "Test Ops", "email": "ops@milkful.test", "role": "Ops"}'
+  -d '{"name": "Test Ops", "email": "ops@freshoza.in", "roles": ["Ops"]}'
 curl -X POST localhost:8001/v1/admin/users/<id>/deactivate -H "Authorization: Bearer <accessToken>"
 ```
 

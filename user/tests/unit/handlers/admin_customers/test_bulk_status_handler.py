@@ -45,7 +45,7 @@ def _event(body: dict) -> dict:
         "body": json.dumps(body),
         "headers": {"x-request-id": "corr-1"},
         "requestContext": {
-            "authorizer": {"lambda": {"adminId": "admin-1", "email": "a@x.com", "role": "Ops"}}
+            "authorizer": {"lambda": {"adminId": "admin-1", "email": "a@x.com", "roles": "Ops", "pages": "customer_accounts,inventory"}}
         },
     }
 

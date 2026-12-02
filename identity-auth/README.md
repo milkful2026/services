@@ -37,21 +37,50 @@ does not touch the consumer OTP pool/flows above in any way.
 |--------|------|------|------|
 | POST | `/v1/admin/auth/login` | FR-1 | none (pre-auth) |
 | POST | `/v1/admin/auth/2fa/verify` | FR-2 | none (pre-auth) |
-| POST | `/v1/admin/users` | FR-3 | Admin JWT, SuperAdmin group |
-| GET | `/v1/admin/users` | FR-4 | Admin JWT, SuperAdmin group |
-| PATCH | `/v1/admin/users/{id}` | FR-4 | Admin JWT, SuperAdmin group |
-| POST | `/v1/admin/users/{id}/deactivate` | FR-4 | Admin JWT, SuperAdmin group |
-| POST | `/v1/admin/users/{id}/reactivate` | FR-4 | Admin JWT, SuperAdmin group |
+| POST | `/v1/admin/users` | FR-3 | Admin JWT, SuperAdmin role |
+| GET | `/v1/admin/users` | FR-4 | Admin JWT, SuperAdmin role |
+| PATCH | `/v1/admin/users/{id}` | FR-4 | Admin JWT, SuperAdmin role |
+| POST | `/v1/admin/users/{id}/deactivate` | FR-4 | Admin JWT, SuperAdmin role |
+| POST | `/v1/admin/users/{id}/reactivate` | FR-4 | Admin JWT, SuperAdmin role |
+| GET | `/v1/admin/me/access` | Page access | Admin JWT, any admin |
+| GET | `/v1/admin/roles` | Page access | Admin JWT, SuperAdmin role |
+| POST | `/v1/admin/roles` | Page access | Admin JWT, SuperAdmin role |
+| PATCH | `/v1/admin/roles/{id}` | Page access | Admin JWT, SuperAdmin role |
+| DELETE | `/v1/admin/roles/{id}` | Page access | Admin JWT, SuperAdmin role |
 
 "Admin JWT" routes sit behind a custom Lambda REQUEST authorizer
 (`src/handlers/admin_authorizer_handler.py`) — not the Cognito JWT
 authorizer the consumer `/v1/auth/logout` route uses — because it also
-re-checks Aurora's live status/role/IP-allowlist on every call (FR-5).
+re-checks Aurora's live status/roles/IP-allowlist on every call (FR-5).
 SuperAdmin-only enforcement happens twice: once implicitly (every
 protected route requires *a* valid Admin Pool JWT) and again explicitly
-inside `AdminUserService` itself (never trusting a client-supplied role,
-services/README.md §5b) — the authorizer does not itself check group
-membership beyond "is this admin Active".
+inside `AdminUserService` / `AdminRoleService` (never trusting a
+client-supplied role, services/README.md §5b).
+
+### Role-based page access
+
+Roles are data (migration `0003_admin_role_page_access.sql`), not a fixed
+list: `admin_role` holds the roles, `admin_user_role` maps users to roles
+(many-to-many), and `admin_role_page` maps roles to portal pages. An
+admin can open the union of their roles' pages. The page catalog lives in
+code (`ASSIGNABLE_PAGES` in `src/domain/admin_models.py`) because a page
+only exists once the portal ships it.
+
+- **SuperAdmin** is the one built-in role: it always has every page,
+  including `users` and `roles`, and can't be edited or deleted. Those
+  two pages are never assignable to other roles (whoever can manage users
+  or roles can make themselves SuperAdmin). The last active SuperAdmin
+  can't lose the role.
+- **Enforcement:** on every request the authorizer resolves the caller's
+  pages live from these tables and passes `roles` / `pages`
+  (comma-joined) in its context. The user service checks
+  `customer_accounts`; catalog and inventory get them as `X-Admin-Roles` /
+  `X-Admin-Pages` headers via API Gateway parameter mapping and check
+  `catalog` / `inventory`. A role or page change applies to the next
+  request; the portal reloads `/v1/admin/me/access` at login and on tab
+  focus.
+- Roles are no longer mirrored into Cognito groups, and the portal never
+  reads roles from the token.
 
 ## Architecture decisions flagged for review
 

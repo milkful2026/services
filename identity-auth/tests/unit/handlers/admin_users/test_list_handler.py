@@ -5,7 +5,7 @@ import pytest
 
 import handlers.admin_users.list_handler as list_handler
 from domain.admin_exceptions import AdminForbiddenError
-from domain.admin_models import AdminRole, AdminStatus, AdminUser, AdminUserPage
+from domain.admin_models import AdminStatus, AdminUser, AdminUserPage
 
 
 class FakeUserService:
@@ -36,14 +36,14 @@ def _event(query=None, caller_role="SuperAdmin"):
     return {
         "headers": {"x-request-id": "corr-1"},
         "queryStringParameters": query,
-        "requestContext": {"authorizer": {"lambda": {"adminId": "caller-1", "email": "c@milkful.test", "role": caller_role}}},
+        "requestContext": {"authorizer": {"lambda": {"adminId": "caller-1", "email": "c@freshoza.in", "roles": caller_role}}},
     }
 
 
 def _admin() -> AdminUser:
     return AdminUser(
-        id=str(uuid.uuid4()), cognito_sub="sub-1", name="A", email="a@milkful.test",
-        role=AdminRole.OPS, status=AdminStatus.ACTIVE, ip_allowlist=[], max_concurrent_sessions=None, created_by=None,
+        id=str(uuid.uuid4()), cognito_sub="sub-1", name="A", email="a@freshoza.in",
+        roles=["Ops"], status=AdminStatus.ACTIVE, ip_allowlist=[], max_concurrent_sessions=None, created_by=None,
     )
 
 
@@ -65,7 +65,7 @@ def test_list_passes_query_filters_through(deps_placeholder=None):
 
     list_handler.handler(_event(query={"role": "Ops", "status": "Active", "search": "priya", "page": "2", "pageSize": "10"}), None)
 
-    assert fake_service.calls[0] == ("SuperAdmin", "Ops", "Active", "priya", 2, 10)
+    assert fake_service.calls[0] == (["SuperAdmin"], "Ops", "Active", "priya", 2, 10)
 
 
 def test_list_forbidden_for_non_super_admin():

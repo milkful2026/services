@@ -38,7 +38,7 @@ def handler(event: dict, context) -> dict:
         return error_response(ValidationError("Missing admin id in path"))
 
     try:
-        updated = deps["user_service"].deactivate_admin(caller["role"], caller["adminId"], target_id, correlation_id)
+        updated = deps["user_service"].deactivate_admin(caller["roles"], caller["adminId"], target_id, correlation_id)
         return success_response(admin_to_dict(updated))
     except IdentityAuthError as exc:
         logger.info(

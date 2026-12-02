@@ -45,6 +45,10 @@ REDIS_PORT = 6379
 INVENTORY_HTTP_URL = os.environ.get("LOCAL_DEV_INVENTORY_HTTP_URL", "http://localhost:8000")
 CATALOG_HTTP_URL = os.environ.get("LOCAL_DEV_CATALOG_HTTP_URL", "http://localhost:8003")
 USER_HTTP_URL = os.environ.get("LOCAL_DEV_USER_HTTP_URL", "http://localhost:8002")
+IDENTITY_AUTH_HTTP_URL = os.environ.get("LOCAL_DEV_IDENTITY_AUTH_HTTP_URL", "http://localhost:8001")
+# Where user/catalog/inventory's local auth shims look up an admin's roles
+# and pages (identity-auth's GET /v1/admin/me/access).
+ADMIN_ACCESS_URL = f"{IDENTITY_AUTH_HTTP_URL}/v1/admin/me/access"
 PRICING_HTTP_URL = os.environ.get("LOCAL_DEV_PRICING_HTTP_URL", "http://localhost:8005")
 WALLET_HTTP_URL = os.environ.get("LOCAL_DEV_WALLET_HTTP_URL", "http://localhost:8006")
 CART_HTTP_URL = os.environ.get("LOCAL_DEV_CART_HTTP_URL", "http://localhost:8004")
@@ -657,6 +661,9 @@ def main() -> None:
             "USER_COGNITO_USER_POOL_ID": pool_id,
             "USER_INVENTORY_INTERNAL_BASE_URL": INVENTORY_HTTP_URL,
             "USER_EVENT_BUS_NAME": "default",
+            # Local dev only — run_local.py's stand-in admin authorizer
+            # asks identity-auth for the caller's roles/pages here.
+            "USER_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
         },
     )
     _write_env_file(
@@ -685,6 +692,7 @@ def main() -> None:
             # a real browser session (which sends `Authorization: Bearer
             # <token>`, not X-Admin-* headers) 401s on every admin route.
             "INVENTORY_LOCAL_ADMIN_AUTH": "true",
+            "INVENTORY_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
             # MA-118/MA-119/MA-150 ------------------------------------
             "INVENTORY_EVENT_BUS_NAME": "default",
             "INVENTORY_EVENT_SOURCE": "inventory",
@@ -715,6 +723,7 @@ def main() -> None:
             # Gateway's authorizer + parameter-mapping hop; without this,
             # a real browser session 401s on every admin route.
             "CATALOG_LOCAL_ADMIN_AUTH": "true",
+            "CATALOG_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
             # MA-156 (MA-42) — CatalogUpdated publish. The EventBridge
             # rule/queue/DLQ this feeds are already wired above
             # (bootstrap_catalog_updated_queue()) — only these two env

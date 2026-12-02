@@ -1,10 +1,20 @@
-"""FastAPI `Depends()` admin-authorizer context — near-direct port of
-`services/inventory/src/handlers/admin_context.py` (MA-48), same
-`{adminId, email, role}` contract and `X-Admin-Id`/`X-Admin-Email`/
-`X-Admin-Role` header transport. See that module's own docstring for why
-this service reads headers rather than a Lambda authorizer event dict:
-Catalog, like Inventory, is FastAPI behind an internal ALB reached via an
-API Gateway VPC Link, not Lambda-proxy.
+"""FastAPI `Depends()` admin-authorizer context for Catalog's admin routes.
+
+Catalog is FastAPI behind an internal ALB reached via an API Gateway VPC
+Link, not Lambda-proxy, so there is no Lambda `event` carrying the
+authorizer context. Instead the CDK stack's parameter mapping copies
+identity-auth's authorizer context (`$context.authorizer.lambda.adminId` /
+`.email` / `.roles` / `.pages`) into `X-Admin-Id` / `X-Admin-Email` /
+`X-Admin-Roles` / `X-Admin-Pages` request headers (see
+infra/catalog/catalog_stack.py), and this module reads them back. A
+header-name typo on either side would degrade to every admin call
+401/403ing rather than failing at deploy time, so keep the two in step.
+
+Access is page-based: the authorizer resolves which portal pages the
+caller's roles grant (live, from identity-auth's role tables) and these
+routes require the `catalog` page. Which roles have that page is configured
+by a SuperAdmin in the portal's Roles & Access screen — nothing here names
+a role.
 """
 
 from __future__ import annotations
@@ -15,36 +25,41 @@ from domain.exceptions import AdminAuthenticationError, AdminForbiddenError
 
 ADMIN_ID_HEADER = "x-admin-id"
 ADMIN_EMAIL_HEADER = "x-admin-email"
-ADMIN_ROLE_HEADER = "x-admin-role"
+ADMIN_ROLES_HEADER = "x-admin-roles"
+ADMIN_PAGES_HEADER = "x-admin-pages"
 
-# Same set confirmed for Inventory (MA-48/MA-150) — Ops is who normally
-# operates Catalog day-to-day; SuperAdmin is let through too so a
-# SuperAdmin never gets locked out of an operational screen they should
-# be able to reach.
-ALLOWED_ROLES = frozenset({"Ops", "SuperAdmin"})
+# The portal page (identity-auth's page catalog key) that grants access to
+# every Catalog admin route.
+REQUIRED_PAGE = "catalog"
+
+
+def _split_csv(value: str | None) -> list[str]:
+    """Roles/pages arrive comma-joined (authorizer context values must be
+    plain strings; role names can't contain commas)."""
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
 def get_caller_admin(request: Request) -> dict:
-    """Raises AdminAuthenticationError (401) if the expected headers are
-    missing — should never happen for a request that actually passed the
-    admin authorizer Lambda, but a handler reached without them must fail
-    loudly, not silently trust an unauthenticated caller."""
+    """Returns {"adminId", "email", "roles", "pages"}. Raises
+    AdminAuthenticationError (401) if the admin id header is missing —
+    should never happen for a request that actually passed the admin
+    authorizer, but a handler reached without it must fail loudly, not
+    silently trust an unauthenticated caller."""
     admin_id = request.headers.get(ADMIN_ID_HEADER)
-    role = request.headers.get(ADMIN_ROLE_HEADER)
-    if not admin_id or not role:
+    if not admin_id:
         raise AdminAuthenticationError("Missing admin identity in request context")
     return {
         "adminId": admin_id,
         "email": request.headers.get(ADMIN_EMAIL_HEADER),
-        "role": role,
+        "roles": _split_csv(request.headers.get(ADMIN_ROLES_HEADER)),
+        "pages": _split_csv(request.headers.get(ADMIN_PAGES_HEADER)),
     }
 
 
-def require_ops_role(request: Request) -> dict:
-    """MA-156 FR-6: every admin route is gated to Ops and SuperAdmin — any
-    other role is authenticated but still 403s, not silently allowed
-    through."""
+def require_catalog_page(request: Request) -> dict:
+    """Every Catalog admin route requires the `catalog` page. An
+    authenticated admin whose roles don't grant it gets a 403."""
     admin = get_caller_admin(request)
-    if admin["role"] not in ALLOWED_ROLES:
-        raise AdminForbiddenError(f"role {admin['role']!r} is not permitted to call this route")
+    if REQUIRED_PAGE not in admin["pages"]:
+        raise AdminForbiddenError("Your roles do not grant access to the catalog page")
     return admin

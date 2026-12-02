@@ -57,9 +57,10 @@ def handler(event: dict, context) -> dict:
 
     try:
         updated = deps["user_service"].update_admin(
-            caller["role"],
+            caller["roles"],
+            caller["adminId"],
             target_id,
-            role=request.role,
+            roles=request.roles,
             ip_allowlist=request.ip_allowlist,
             ip_allowlist_set=ip_allowlist_set,
             max_concurrent_sessions=request.max_concurrent_sessions,

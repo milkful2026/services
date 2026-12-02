@@ -45,7 +45,7 @@ def handler(event: dict, context) -> dict:
         page, page_size = 1, deps["settings"].admin_default_page_size
 
     try:
-        result = deps["user_service"].list_admins(caller["role"], role, status, search, page, page_size)
+        result = deps["user_service"].list_admins(caller["roles"], role, status, search, page, page_size)
         return success_response(admin_page_to_dict(result))
     except IdentityAuthError as exc:
         logger.info(

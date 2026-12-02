@@ -236,6 +236,33 @@ class IdentityAuthStack(Stack):
             handler="handlers.admin_users.reactivate_handler.handler",
             **common_lambda_kwargs,
         )
+        admin_me_access_fn = lambda_.Function(
+            self,
+            "AdminMeAccessFunction",
+            handler="handlers.admin_me_access_handler.handler",
+            **common_lambda_kwargs,
+        )
+        admin_list_roles_fn = lambda_.Function(
+            self, "AdminListRolesFunction", handler="handlers.admin_roles.list_handler.handler", **common_lambda_kwargs
+        )
+        admin_create_role_fn = lambda_.Function(
+            self,
+            "AdminCreateRoleFunction",
+            handler="handlers.admin_roles.create_handler.handler",
+            **common_lambda_kwargs,
+        )
+        admin_update_role_fn = lambda_.Function(
+            self,
+            "AdminUpdateRoleFunction",
+            handler="handlers.admin_roles.update_handler.handler",
+            **common_lambda_kwargs,
+        )
+        admin_delete_role_fn = lambda_.Function(
+            self,
+            "AdminDeleteRoleFunction",
+            handler="handlers.admin_roles.delete_handler.handler",
+            **common_lambda_kwargs,
+        )
         admin_authorizer_fn = lambda_.Function(
             self,
             "AdminAuthorizerFunction",
@@ -251,6 +278,11 @@ class IdentityAuthStack(Stack):
             admin_update_user_fn,
             admin_deactivate_user_fn,
             admin_reactivate_user_fn,
+            admin_me_access_fn,
+            admin_list_roles_fn,
+            admin_create_role_fn,
+            admin_update_role_fn,
+            admin_delete_role_fn,
             admin_authorizer_fn,
         )
         for fn in admin_fns:
@@ -277,6 +309,13 @@ class IdentityAuthStack(Stack):
             admin_deactivate_user_fn,
             admin_reactivate_user_fn,
             admin_authorizer_fn,
+            role_access_fns={
+                "me_access": admin_me_access_fn,
+                "list_roles": admin_list_roles_fn,
+                "create_role": admin_create_role_fn,
+                "update_role": admin_update_role_fn,
+                "delete_role": admin_delete_role_fn,
+            },
         )
         self._build_waf(http_api)
         self._build_otp_requested_rule(event_bus_name)
@@ -372,6 +411,7 @@ class IdentityAuthStack(Stack):
         admin_deactivate_user_fn: lambda_.Function,
         admin_reactivate_user_fn: lambda_.Function,
         admin_authorizer_fn: lambda_.Function,
+        role_access_fns: dict[str, lambda_.Function],
     ) -> None:
         # Simple-response REQUEST authorizer (FR-5) — checks live
         # Aurora status/role/ip_allowlist on every call. Caching
@@ -406,6 +446,12 @@ class IdentityAuthStack(Stack):
                 admin_reactivate_user_fn,
                 admin_authorizer,
             ),
+            # Role-based page access
+            ("/v1/admin/me/access", apigwv2.HttpMethod.GET, role_access_fns["me_access"], admin_authorizer),
+            ("/v1/admin/roles", apigwv2.HttpMethod.GET, role_access_fns["list_roles"], admin_authorizer),
+            ("/v1/admin/roles", apigwv2.HttpMethod.POST, role_access_fns["create_role"], admin_authorizer),
+            ("/v1/admin/roles/{id}", apigwv2.HttpMethod.PATCH, role_access_fns["update_role"], admin_authorizer),
+            ("/v1/admin/roles/{id}", apigwv2.HttpMethod.DELETE, role_access_fns["delete_role"], admin_authorizer),
         ]
         for path, method, fn, authorizer in routes:
             http_api.add_routes(

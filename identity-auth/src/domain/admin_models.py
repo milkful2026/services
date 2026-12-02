@@ -14,13 +14,39 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
+# Roles are data (the `admin_role` table), not a fixed enum: a SuperAdmin
+# can create new roles from the portal and choose which pages each one
+# opens. The one built-in role is SuperAdmin, which always has every page
+# (including user and role management) and can never be edited/deleted.
+SUPER_ADMIN_ROLE = "SuperAdmin"
 
-class AdminRole(str, Enum):
-    OPS = "Ops"
-    FINANCE = "Finance"
-    SUPPORT = "Support"
-    MARKETING = "Marketing"
-    SUPER_ADMIN = "SuperAdmin"
+# The page catalog. Pages are code (a page only exists once the portal
+# ships it), so the catalog lives here rather than in a table; the
+# `admin_role_page.page_key` column stores these keys. Order is the
+# portal's display order.
+ASSIGNABLE_PAGES: dict[str, str] = {
+    "customer_accounts": "Customer Accounts",
+    "inventory": "Inventory",
+    "catalog": "Catalog",
+}
+
+# Never assignable to a custom role: anyone who can manage admin users or
+# roles can grant themselves SuperAdmin, so these stay SuperAdmin-only.
+SUPER_ADMIN_ONLY_PAGES: dict[str, str] = {
+    "users": "Users",
+    "roles": "Roles & Access",
+}
+
+ALL_PAGES: dict[str, str] = {**ASSIGNABLE_PAGES, **SUPER_ADMIN_ONLY_PAGES}
+
+
+def effective_pages(role_names: list[str], pages_from_roles: set[str]) -> list[str]:
+    """The pages an admin can open: every page for a SuperAdmin, else the
+    union of their roles' pages — always returned in catalog order, and
+    never including a page the catalog no longer knows about."""
+    if SUPER_ADMIN_ROLE in role_names:
+        return list(ALL_PAGES)
+    return [key for key in ASSIGNABLE_PAGES if key in pages_from_roles]
 
 
 class AdminStatus(str, Enum):
@@ -35,12 +61,29 @@ class AdminUser:
     cognito_sub: str
     name: str
     email: str
-    role: AdminRole
     status: AdminStatus
+    roles: list[str] = field(default_factory=list)
     ip_allowlist: list[str] = field(default_factory=list)
     max_concurrent_sessions: int | None = None
     last_login_at: datetime | None = None
     created_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+    @property
+    def is_super_admin(self) -> bool:
+        return SUPER_ADMIN_ROLE in self.roles
+
+
+@dataclass
+class AdminRoleDefinition:
+    id: str
+    name: str
+    description: str | None = None
+    is_system: bool = False
+    pages: list[str] = field(default_factory=list)
+    user_count: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

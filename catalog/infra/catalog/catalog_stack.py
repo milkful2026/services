@@ -344,8 +344,13 @@ class CatalogStack(Stack):
         admin_parameter_mapping.append_header(
             "x-admin-email", apigwv2.MappingValue.context_variable("authorizer.lambda.email")
         )
+        # Roles and portal pages, comma-joined by identity-auth's
+        # authorizer; admin_context.py requires this service's page.
         admin_parameter_mapping.append_header(
-            "x-admin-role", apigwv2.MappingValue.context_variable("authorizer.lambda.role")
+            "x-admin-roles", apigwv2.MappingValue.context_variable("authorizer.lambda.roles")
+        )
+        admin_parameter_mapping.append_header(
+            "x-admin-pages", apigwv2.MappingValue.context_variable("authorizer.lambda.pages")
         )
 
         def _admin_integration(integration_id: str) -> apigwv2_integrations.HttpAlbIntegration:

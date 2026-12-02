@@ -116,6 +116,11 @@ def test_no_stray_handler_lambdas_beyond_consumer_and_admin(template):
         "handlers.admin_users.deactivate_handler.handler",
         "handlers.admin_users.reactivate_handler.handler",
         "handlers.admin_authorizer_handler.handler",
+        "handlers.admin_me_access_handler.handler",
+        "handlers.admin_roles.list_handler.handler",
+        "handlers.admin_roles.create_handler.handler",
+        "handlers.admin_roles.update_handler.handler",
+        "handlers.admin_roles.delete_handler.handler",
     }
     assert handlers == consumer_handlers | admin_handlers
 
@@ -157,6 +162,11 @@ def test_admin_routes_exist_with_correct_authorization(template):
         "PATCH /v1/admin/users/{id}",
         "POST /v1/admin/users/{id}/deactivate",
         "POST /v1/admin/users/{id}/reactivate",
+        "GET /v1/admin/me/access",
+        "GET /v1/admin/roles",
+        "POST /v1/admin/roles",
+        "PATCH /v1/admin/roles/{id}",
+        "DELETE /v1/admin/roles/{id}",
     }
     assert pre_auth <= by_key.keys()
     assert protected <= by_key.keys()
@@ -192,6 +202,11 @@ def test_no_stray_routes_beyond_consumer_and_admin(template):
         "PATCH /v1/admin/users/{id}",
         "POST /v1/admin/users/{id}/deactivate",
         "POST /v1/admin/users/{id}/reactivate",
+        "GET /v1/admin/me/access",
+        "GET /v1/admin/roles",
+        "POST /v1/admin/roles",
+        "PATCH /v1/admin/roles/{id}",
+        "DELETE /v1/admin/roles/{id}",
     }
     assert found_keys == consumer_route_keys | admin_route_keys
 

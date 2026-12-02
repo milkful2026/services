@@ -17,30 +17,44 @@ import uuid
 from adapters.admin_interfaces import (
     AdminCognitoPort,
     AdminEventPublisherPort,
+    AdminRoleRepositoryPort,
     AdminSessionRegistryPort,
     AdminUserRepositoryPort,
 )
 from domain.admin_exceptions import (
-    AdminForbiddenError,
     AdminNotFoundError,
     AdminValidationError,
     InvalidCidrError,
     InvalidRoleError,
+    LastSuperAdminError,
     SelfDeactivationError,
+    SelfRoleChangeError,
 )
-from domain.admin_models import AdminRole, AdminStatus, AdminUser, AdminUserPage
+from domain.admin_models import SUPER_ADMIN_ROLE, AdminStatus, AdminUser, AdminUserPage
+from domain.admin_roles.role_service import require_super_admin
 
 logger = logging.getLogger(__name__)
 
-_VALID_ROLES = {r.value for r in AdminRole}
 _VALID_STATUSES = {s.value for s in AdminStatus}
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-def validate_role(role: str) -> str:
-    if role not in _VALID_ROLES:
-        raise InvalidRoleError(f"role must be one of {sorted(_VALID_ROLES)}")
-    return role
+def validate_roles(roles: list[str], role_repo: AdminRoleRepositoryPort) -> list[str]:
+    """At least one role, and every one must exist. Returns the roles'
+    stored names (so "ops" becomes "Ops"), de-duplicated and alphabetical."""
+    if not roles:
+        raise InvalidRoleError("Select at least one role")
+    canonical: dict[str, str] = {}
+    unknown: list[str] = []
+    for requested in roles:
+        role = role_repo.get_role_by_name(requested.strip())
+        if role is None:
+            unknown.append(requested)
+        else:
+            canonical[role.name.lower()] = role.name
+    if unknown:
+        raise InvalidRoleError(f"Unknown role(s): {', '.join(sorted(unknown))}")
+    return sorted(canonical.values())
 
 
 def validate_status_filter(status: str) -> str:
@@ -68,11 +82,6 @@ def validate_max_concurrent_sessions(value: int) -> int:
     return value
 
 
-def _require_super_admin(caller_role: str) -> None:
-    if caller_role != AdminRole.SUPER_ADMIN.value:
-        raise AdminForbiddenError()
-
-
 class AdminUserService:
     def __init__(
         self,
@@ -80,29 +89,34 @@ class AdminUserService:
         cognito: AdminCognitoPort,
         session_registry: AdminSessionRegistryPort,
         event_publisher: AdminEventPublisherPort,
+        role_repo: AdminRoleRepositoryPort,
     ) -> None:
         self._admin_repo = admin_repo
+        self._role_repo = role_repo
         self._cognito = cognito
         self._session_registry = session_registry
         self._event_publisher = event_publisher
 
     def create_admin(
         self,
-        caller_role: str,
+        caller_roles: list[str],
         caller_admin_id: str,
         name: str,
         email: str,
-        role: str,
+        roles: list[str],
         correlation_id: str,
     ) -> AdminUser:
         """FR-3 — Super-Admin-only invite. Saga: Cognito user created
-        first, then the Aurora insert. If the Aurora insert (or the
-        Cognito group assignment right after user creation) fails, the
-        just-created Cognito user is deleted so no orphaned Cognito
-        identity is left with no matching Aurora record. The
-        `admin.user.created` event is only emitted after BOTH writes
-        have succeeded."""
-        _require_super_admin(caller_role)
+        first, then the Aurora insert (user row + role mappings in one
+        transaction). If the Aurora insert fails, the just-created Cognito
+        user is deleted so no orphaned Cognito identity is left with no
+        matching Aurora record. The `admin.user.created` event is only
+        emitted after BOTH writes have succeeded.
+
+        Roles live only in Aurora (`admin_user_role`); they are no longer
+        mirrored into Cognito groups, since roles are created at runtime
+        and the authorizer reads Aurora on every request anyway."""
+        require_super_admin(caller_roles)
 
         name = name.strip()
         email = email.strip().lower()
@@ -110,7 +124,7 @@ class AdminUserService:
             raise AdminValidationError("name must be 2-100 characters")
         if not _EMAIL_PATTERN.match(email):
             raise AdminValidationError("Invalid email format")
-        validate_role(role)
+        validated_roles = validate_roles(roles, self._role_repo)
 
         # AdminCreateUser's own UsernameExistsException (mapped by the
         # adapter to AdminEmailExistsError) is the authoritative 409
@@ -121,22 +135,13 @@ class AdminUserService:
         cognito_sub = self._cognito.admin_create_user(email, name)
 
         try:
-            self._cognito.set_group(email, role)
-        except Exception as original_exc:
-            logger.error(
-                "admin_user_service.create_admin: group assignment failed, compensating",
-                extra={"correlationId": correlation_id, "email": email},
-            )
-            self._compensate_create_failure(email, original_exc, correlation_id)
-
-        try:
             created = self._admin_repo.create(
                 AdminUser(
                     id=str(uuid.uuid4()),
                     cognito_sub=cognito_sub,
                     name=name,
                     email=email,
-                    role=AdminRole(role),
+                    roles=validated_roles,
                     status=AdminStatus.PENDING,
                     ip_allowlist=[],
                     max_concurrent_sessions=None,
@@ -157,7 +162,7 @@ class AdminUserService:
         # password-set email, mirroring OtpRequested's own precedent.
         self._event_publisher.publish_admin_event(
             "admin.user.created",
-            {"adminId": created.id, "email": created.email, "role": created.role.value, "createdBy": caller_admin_id},
+            {"adminId": created.id, "email": created.email, "roles": created.roles, "createdBy": caller_admin_id},
             correlation_id,
         )
         return created
@@ -168,7 +173,7 @@ class AdminUserService:
         raises (e.g. a transient Cognito throttle), that new exception
         must not silently replace `original_exc` in what the caller
         sees — a masked root cause is exactly how an orphaned Cognito
-        user (group-assigned or not, with no matching Aurora row) goes
+        user (with no matching Aurora row) goes
         unnoticed. Logged critically as its own distinct failure mode
         so ops has a durable signal to reconcile, then re-raises the
         original failure either way."""
@@ -186,16 +191,15 @@ class AdminUserService:
 
     def list_admins(
         self,
-        caller_role: str,
+        caller_roles: list[str],
         role: str | None,
         status: str | None,
         search: str | None,
         page: int,
         page_size: int,
     ) -> AdminUserPage:
-        _require_super_admin(caller_role)
-        if role is not None:
-            validate_role(role)
+        require_super_admin(caller_roles)
+        # `role` filters by role name; an unknown name simply matches no one.
         if status is not None:
             validate_status_filter(status)
         if page < 1:
@@ -206,100 +210,84 @@ class AdminUserService:
 
     def update_admin(
         self,
-        caller_role: str,
+        caller_roles: list[str],
+        caller_admin_id: str,
         target_id: str,
-        role: str | None,
+        roles: list[str] | None,
         ip_allowlist: list[str] | None,
         ip_allowlist_set: bool,
         max_concurrent_sessions: int | None,
         max_concurrent_sessions_set: bool,
         correlation_id: str,
     ) -> AdminUser:
-        """FR-4 PATCH — a role change emits `admin.role.assigned` and
-        invalidates the target's active session (AdminUserGlobalSignOut):
-        this is the correct primitive for spec §9's documented trade-off
-        ("existing access token remains valid until its own expiry, but
-        the refresh token is invalidated") — GlobalSignOut only breaks
-        future REFRESH_TOKEN_AUTH calls, it does not (and cannot) revoke
-        an already-issued, still-unexpired access token's JWT signature."""
-        _require_super_admin(caller_role)
+        """FR-4 PATCH. `roles`, when given, replaces the admin's whole role
+        list. A role change emits `admin.role.assigned` and invalidates the
+        target's sessions (AdminUserGlobalSignOut), so the portal reloads
+        their page access at next login. Spec §9's trade-off still holds
+        (an issued access token stays valid until expiry), but page access
+        is enforced live by the authorizer on every request, so it changes
+        immediately regardless."""
+        require_super_admin(caller_roles)
         target = self._admin_repo.get_by_id(target_id)
         if target is None:
             raise AdminNotFoundError()
+        if roles is not None and target_id == caller_admin_id:
+            raise SelfRoleChangeError()
 
-        validated_role = validate_role(role) if role is not None else None
+        validated_roles = validate_roles(roles, self._role_repo) if roles is not None else None
         validated_ips = validate_cidr_list(ip_allowlist or []) if ip_allowlist_set else None
         validated_max_sessions = (
             validate_max_concurrent_sessions(max_concurrent_sessions)
             if max_concurrent_sessions_set and max_concurrent_sessions is not None
             else max_concurrent_sessions
         )
-        # Captured BEFORE any write — a repository implementation that
-        # mutates its returned object in place (as some ORMs do) would
-        # otherwise make this comparison always see the already-updated
-        # value.
-        original_role = target.role.value
+        # Captured BEFORE any write: a repository that mutates its returned
+        # object in place would otherwise make this comparison see the
+        # already-updated value.
+        original_roles = sorted(target.roles)
         target_email = target.email
-        role_changing = validated_role is not None and validated_role != original_role
+        roles_changing = validated_roles is not None and validated_roles != original_roles
 
-        # Cognito Group membership is changed BEFORE the Aurora write
-        # (not after, as this previously did): if set_group fails here,
-        # nothing has changed in Aurora yet and the request just fails
-        # cleanly. The reverse order (Aurora first) risks committing the
-        # new role in Aurora and then failing to mirror it into Cognito
-        # with no rollback — the two sources of truth this module's own
-        # docstring says are "kept in sync on every role change" would
-        # silently desync instead.
-        if role_changing:
-            self._cognito.set_group(target_email, validated_role)
+        # Never let the last active SuperAdmin lose the role: nobody would
+        # be left who can manage users or roles.
+        if (
+            roles_changing
+            and target.is_super_admin
+            and SUPER_ADMIN_ROLE not in validated_roles
+            and target.status == AdminStatus.ACTIVE
+            and self._admin_repo.count_active_super_admins() <= 1
+        ):
+            raise LastSuperAdminError()
 
-        try:
-            updated = self._admin_repo.update_role_and_config(
-                target_id,
-                role=validated_role,
-                ip_allowlist=validated_ips,
-                max_concurrent_sessions=validated_max_sessions,
-                max_concurrent_sessions_set=max_concurrent_sessions_set,
-            )
-        except Exception:
-            if role_changing:
-                # Aurora is the record system list/detail reads come
-                # from, so a failure here after Cognito already changed
-                # must not leave the two silently desynced. Best-effort
-                # revert; if the revert itself fails, that failure is
-                # logged critically (not swallowed) so ops can
-                # reconcile manually, and the ORIGINAL Aurora error is
-                # still what propagates to the caller — a revert
-                # failure must not mask the real cause of the request
-                # failing.
-                try:
-                    self._cognito.set_group(target_email, original_role)
-                except Exception:
-                    logger.critical(
-                        "admin_user_service.update_admin: Aurora write failed AND Cognito "
-                        "group revert failed — admin is desynced (Cognito=%s, Aurora=%s) "
-                        "and needs manual reconciliation",
-                        validated_role,
-                        original_role,
-                        extra={"correlationId": correlation_id, "adminId": target_id, "email": target_email},
-                    )
-            raise
+        updated = self._admin_repo.update_role_and_config(
+            target_id,
+            roles=validated_roles if roles_changing else None,
+            ip_allowlist=validated_ips,
+            max_concurrent_sessions=validated_max_sessions,
+            max_concurrent_sessions_set=max_concurrent_sessions_set,
+        )
 
-        if role_changing:
+        if roles_changing:
             self._cognito.global_sign_out(target_email)
             self._session_registry.invalidate_all(target_id)
             self._event_publisher.publish_admin_event(
                 "admin.role.assigned",
-                {"adminId": target_id, "email": target_email, "role": validated_role, "changedBy": caller_role},
+                {
+                    "adminId": target_id,
+                    "email": target_email,
+                    "roles": validated_roles,
+                    "previousRoles": original_roles,
+                    "changedBy": caller_admin_id,
+                },
                 correlation_id,
             )
 
         return updated
 
     def deactivate_admin(
-        self, caller_role: str, caller_admin_id: str, target_id: str, correlation_id: str
+        self, caller_roles: list[str], caller_admin_id: str, target_id: str, correlation_id: str
     ) -> AdminUser:
-        _require_super_admin(caller_role)
+        require_super_admin(caller_roles)
         if target_id == caller_admin_id:
             raise SelfDeactivationError()
 
@@ -341,10 +329,10 @@ class AdminUserService:
         )
         return self._admin_repo.get_by_id(target_id)
 
-    def reactivate_admin(self, caller_role: str, target_id: str, correlation_id: str) -> AdminUser:
+    def reactivate_admin(self, caller_roles: list[str], target_id: str, correlation_id: str) -> AdminUser:
         """Does not restore any previously-revoked session (spec FR-4) —
         no session_registry/Cognito call here beyond the status flip."""
-        _require_super_admin(caller_role)
+        require_super_admin(caller_roles)
         target = self._admin_repo.get_by_id(target_id)
         if target is None:
             raise AdminNotFoundError()

@@ -3,8 +3,8 @@ FR-1), GET /v1/inventory/{productId}/batches (MA-150 FR-2),
 GET /v1/inventory (MA-150 FR-3), GET /v1/inventory/{productId}/audit-log
 (MA-150 FR-4).
 
-All five routes require the Ops role (MA-119 §5 / MA-150 §5 D4), enforced
-by `require_ops_role` — see admin_context.py for how the admin
+All five routes require the `inventory` portal page (granted via roles),
+enforced by `require_inventory_page` — see admin_context.py for how the admin
 authorizer's context reaches this handler. `adminId` for the audit row
 always comes from that context, never the request body (MA-119 FR-1 /
 MA-150 §5's anti-spoofing rule).
@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Query
 from domain.exceptions import ValidationError
 from domain.inventory_stock_service import InventoryStockService
 from domain.models import StockState
-from handlers.admin_context import require_ops_role
+from handlers.admin_context import require_inventory_page
 from handlers.dependencies import get_inventory_stock_service
 from handlers.dto import (
     AdjustRequest,
@@ -36,7 +36,7 @@ router = APIRouter(prefix="/v1", tags=["inventory-admin"])
 @router.patch("/inventory")
 def adjust_inventory(
     body: AdjustRequest,
-    admin: dict = Depends(require_ops_role),
+    admin: dict = Depends(require_inventory_page),
     service: InventoryStockService = Depends(get_inventory_stock_service),
 ):
     stock, audit_entry = service.adjust(
@@ -50,7 +50,7 @@ def adjust_inventory(
 @router.post("/inventory/receive", status_code=201)
 def receive_inventory(
     body: ReceiveRequest,
-    admin: dict = Depends(require_ops_role),
+    admin: dict = Depends(require_inventory_page),
     service: InventoryStockService = Depends(get_inventory_stock_service),
 ):
     batch, stock, audit_entry = service.receive(
@@ -73,7 +73,7 @@ def receive_inventory(
 @router.get("/inventory/{product_id}/batches")
 def get_batches(
     product_id: str,
-    admin: dict = Depends(require_ops_role),
+    admin: dict = Depends(require_inventory_page),
     service: InventoryStockService = Depends(get_inventory_stock_service),
 ):
     batches = service.get_batches(product_id)
@@ -85,7 +85,7 @@ def list_inventory(
     stockState: str | None = Query(default=None),  # noqa: N803 — wire contract casing
     page: int = Query(default=1, ge=1),
     pageSize: int = Query(default=50, ge=1, le=500),  # noqa: N803
-    admin: dict = Depends(require_ops_role),
+    admin: dict = Depends(require_inventory_page),
     service: InventoryStockService = Depends(get_inventory_stock_service),
 ):
     status_filter = None
@@ -103,7 +103,7 @@ def get_audit_log(
     product_id: str,
     page: int = Query(default=1, ge=1),
     pageSize: int = Query(default=50, ge=1, le=500),  # noqa: N803
-    admin: dict = Depends(require_ops_role),
+    admin: dict = Depends(require_inventory_page),
     service: InventoryStockService = Depends(get_inventory_stock_service),
 ):
     result = service.get_audit_log(product_id, page, pageSize)

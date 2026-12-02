@@ -49,7 +49,7 @@ def handler(event: dict, context) -> dict:
 
     try:
         created = deps["user_service"].create_admin(
-            caller["role"], caller["adminId"], request.name, request.email, request.role, correlation_id
+            caller["roles"], caller["adminId"], request.name, request.email, request.roles, correlation_id
         )
         return success_response(admin_to_dict(created), status_code=201)
     except IdentityAuthError as exc:

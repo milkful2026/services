@@ -110,7 +110,7 @@ def test_publish_admin_event_uses_fixed_envelope(publisher, monkeypatch):
 
     publisher.publish_admin_event(
         "admin.user.created",
-        {"adminId": "admin-1", "email": "a@milkful.test", "role": "Ops", "createdBy": "admin-0"},
+        {"adminId": "admin-1", "email": "a@freshoza.in", "role": "Ops", "createdBy": "admin-0"},
         "corr-1",
     )
 

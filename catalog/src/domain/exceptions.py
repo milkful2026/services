@@ -68,7 +68,7 @@ class AdminAuthenticationError(CatalogError):
 
 
 class AdminForbiddenError(CatalogError):
-    """FR-6: an authenticated caller without the Ops/SuperAdmin role."""
+    """FR-6: an authenticated caller whose roles don't grant the catalog page."""
 
     error_code = "FORBIDDEN"
     http_status = 403

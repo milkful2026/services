@@ -25,7 +25,13 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from domain.admin_models import AdminTokenBundle, AdminUser, AdminUserPage, LoginChallenge
+from domain.admin_models import (
+    AdminRoleDefinition,
+    AdminTokenBundle,
+    AdminUser,
+    AdminUserPage,
+    LoginChallenge,
+)
 
 
 class AdminCognitoPort(Protocol):
@@ -53,11 +59,6 @@ class AdminCognitoPort(Protocol):
         when the paired Aurora insert fails."""
         ...
 
-    def set_group(self, email: str, role: str) -> None:
-        """Ensures Cognito group membership mirrors exactly one role —
-        adds `role`'s group and removes every other fixed-role group."""
-        ...
-
     def global_sign_out(self, email: str) -> None:
         """AdminUserGlobalSignOut (FR-4 deactivate) — revokes every
         refresh token for this admin immediately."""
@@ -79,7 +80,7 @@ class AdminUserRepositoryPort(Protocol):
 
     def get_by_cognito_sub(self, cognito_sub: str) -> AdminUser | None:
         """Used by the FR-5 API Gateway authorizer to resolve the JWT's
-        `sub` claim to a live status/role/IP-allowlist row on every
+        `sub` claim to a live status/roles/IP-allowlist row on every
         request — never trusting the JWT's own (potentially stale)
         claims for authorization decisions."""
         ...
@@ -98,7 +99,7 @@ class AdminUserRepositoryPort(Protocol):
     def update_role_and_config(
         self,
         admin_id: str,
-        role: str | None,
+        roles: list[str] | None,
         ip_allowlist: list[str] | None,
         max_concurrent_sessions: int | None,
         max_concurrent_sessions_set: bool,
@@ -109,6 +110,37 @@ class AdminUserRepositoryPort(Protocol):
     def set_last_login_now(self, admin_id: str) -> None: ...
 
     def count_active_super_admins(self) -> int: ...
+
+
+class AdminRoleRepositoryPort(Protocol):
+    def set_correlation_id(self, correlation_id: str) -> None: ...
+
+    def list_roles(self) -> list[AdminRoleDefinition]: ...
+
+    def get_role(self, role_id: str) -> AdminRoleDefinition | None: ...
+
+    def get_role_by_name(self, name: str) -> AdminRoleDefinition | None:
+        """Case-insensitive."""
+        ...
+
+    def pages_for_roles(self, role_names: list[str]) -> set[str]:
+        """Union of the page keys granted by any of `role_names`."""
+        ...
+
+    def create_role(self, name: str, description: str | None, pages: list[str]) -> AdminRoleDefinition: ...
+
+    def update_role(
+        self,
+        role_id: str,
+        name: str | None,
+        description: str | None,
+        description_set: bool,
+        pages: list[str] | None,
+    ) -> AdminRoleDefinition: ...
+
+    def delete_role(self, role_id: str) -> None:
+        """Raises AdminRoleInUseError while any user still holds it."""
+        ...
 
 
 class AdminChallengeStorePort(Protocol):

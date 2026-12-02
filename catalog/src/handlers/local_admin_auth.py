@@ -1,103 +1,116 @@
-"""Local-dev-only ASGI middleware that forwards the browser's own
-Authorization Bearer token into the X-Admin-Id/-Email/-Role request
-headers admin_context.py reads. Direct port of
-`services/inventory/src/handlers/local_admin_auth.py` (MA-48) — see that
-module's own docstring for the full reasoning (API Gateway's real Lambda
-REQUEST authorizer + parameter-mapping hop has no local-dev stand-in for
-a FastAPI/ALB service, unlike the Lambda-shaped services, where
-_lambda_local_server.py's `(handler, authorizer)` tuple route convention
-already covers this).
+"""Local-dev-only ASGI middleware standing in for API Gateway's admin
+authorizer + parameter-mapping hop in front of Catalog's FastAPI admin
+routes (which have no other local stand-in, unlike the Lambda-shaped
+services).
 
-Same trust model: the JWT payload is decoded as-is, signature unchecked
-(moto's own Cognito tokens aren't properly signed either).
+It takes the browser's `Authorization: Bearer <token>`, asks identity-auth
+who that admin is and which portal pages their roles grant (GET
+/v1/admin/me/access — identity-auth runs its real authorizer in front of
+it), and writes the answer into the same X-Admin-Id / -Email / -Roles /
+-Pages headers production's parameter mapping sets, which admin_context.py
+then reads. So local access follows the real roles and pages configured in
+the portal, not a hard-coded role.
 
 Gated behind CATALOG_LOCAL_ADMIN_AUTH (bootstrap.py-written, local-dev
-only — mirrors handlers/app.py's CATALOG_CORS_ALLOW_ALL pattern) so this
-never runs against real traffic, where the real headers already arrive
-from API Gateway and must not be overwritten by a caller-supplied
-Authorization header instead.
+only) so this never runs against real traffic, where the real headers
+already arrive from API Gateway and must not be overwritten. The lookup URL
+comes from CATALOG_LOCAL_ADMIN_ACCESS_URL (also written by bootstrap.py).
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
+import asyncio
 import json
+import os
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 ADMIN_ID_HEADER = b"x-admin-id"
 ADMIN_EMAIL_HEADER = b"x-admin-email"
-ADMIN_ROLE_HEADER = b"x-admin-role"
+ADMIN_ROLES_HEADER = b"x-admin-roles"
+ADMIN_PAGES_HEADER = b"x-admin-pages"
+_ADMIN_HEADER_NAMES = {ADMIN_ID_HEADER, ADMIN_EMAIL_HEADER, ADMIN_ROLES_HEADER, ADMIN_PAGES_HEADER}
+
+_DEFAULT_ACCESS_URL = "http://localhost:8001/v1/admin/me/access"
+_CACHE_TTL_SECONDS = 5.0
 
 
-def _decode_jwt_claims_unsafe(token: str) -> dict:
-    """Decodes a JWT's payload segment without verifying its signature.
-    Returns {} for anything malformed — a bad/absent token must fall
-    through to admin_context.py's own 401, not raise here."""
+def fetch_admin_access(access_url: str, bearer_token: str) -> dict | None:
+    """identity-auth's answer for this token, or None when it rejects the
+    token or can't be reached (which denies access rather than granting
+    it)."""
+    request = urllib.request.Request(access_url, headers={"Authorization": f"Bearer {bearer_token}"})
     try:
-        payload_b64 = token.split(".")[1]
-        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
-        return json.loads(base64.urlsafe_b64decode(padded))
-    except (IndexError, ValueError, binascii.Error, UnicodeDecodeError):
-        return {}
+        with urllib.request.urlopen(request, timeout=3) as response:  # noqa: S310 — fixed local URL
+            return json.loads(response.read().decode("utf-8")).get("data")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return None
+
+
+def _as_str_list(value) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
 class LocalAdminAuthMiddleware:
-    """Raw ASGI middleware (not BaseHTTPMiddleware) so it can mutate
-    `scope["headers"]` directly — the request object(s) built downstream
-    read headers from this same scope dict, so an in-place edit here is
-    visible to admin_context.py's `request.headers.get(...)` without
-    needing to intercept/replay the request body."""
+    """Raw ASGI middleware (not BaseHTTPMiddleware) so it can rewrite
+    `scope["headers"]` in place — the request objects built downstream read
+    headers from this same scope dict."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        access_url: str | None = None,
+        fetch_access: Callable[[str, str], dict | None] = fetch_admin_access,
+    ) -> None:
         self.app = app
+        self._access_url = access_url or os.environ.get("CATALOG_LOCAL_ADMIN_ACCESS_URL", _DEFAULT_ACCESS_URL)
+        self._fetch_access = fetch_access
+        # A page usually fires several admin calls at once; a few seconds
+        # of caching per token avoids one lookup each, while a role change
+        # still shows up almost immediately. Only successes are cached, so a
+        # brief identity-auth hiccup doesn't keep denying the next calls.
+        self._cache: dict[str, tuple[float, dict]] = {}
+
+    async def _lookup(self, token: str) -> dict | None:
+        now = time.monotonic()
+        cached = self._cache.get(token)
+        if cached is not None and now - cached[0] < _CACHE_TTL_SECONDS:
+            return cached[1]
+        # Blocking HTTP call — run it off the event loop.
+        access = await asyncio.to_thread(self._fetch_access, self._access_url, token)
+        # Drop expired entries so the cache can't grow without bound.
+        for stale in [t for t, (at, _) in self._cache.items() if now - at >= _CACHE_TTL_SECONDS]:
+            del self._cache[stale]
+        if access is not None:
+            self._cache[token] = (now, access)
+        return access
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        headers = dict(scope["headers"])
-        auth_header = headers.get(b"authorization", b"").decode("latin-1")
-        if auth_header.lower().startswith("bearer "):
-            claims = _decode_jwt_claims_unsafe(auth_header[7:])
-            admin_id = claims.get("sub")
-            groups = claims.get("cognito:groups") or []
-            # A hand-crafted local token's `cognito:groups` could be a
-            # bare string rather than a list (every other claim here is
-            # scalar, an easy mistake) — `groups[0]` on a string silently
-            # yields its first character (e.g. "Ops" -> "O"), a
-            # plausible-looking role that fails role-gating with a
-            # confusing 403 instead of this falling through to
-            # admin_context.py's own 401 for malformed claims, as
-            # documented above.
-            role = groups[0] if isinstance(groups, list) and groups else None
-            email = claims.get("email")
-            # Claims come from an unverified token payload, not a typed
-            # schema — a hand-crafted/malformed local JWT could carry a
-            # non-string sub/group/email, which would otherwise raise
-            # AttributeError out of .encode() below instead of falling
-            # through to admin_context.py's own 401 as documented.
-            if not isinstance(admin_id, str):
-                admin_id = None
-            if not isinstance(role, str):
-                role = None
-            if not isinstance(email, str):
-                email = None
-            if admin_id and role:
-                # Strip any caller-supplied X-Admin-* headers first —
-                # Starlette's Headers.get() returns the FIRST match, so
-                # appending without stripping would let a client-sent
-                # X-Admin-Role silently win over the token-derived one.
-                admin_header_names = {ADMIN_ID_HEADER, ADMIN_ROLE_HEADER, ADMIN_EMAIL_HEADER}
-                new_headers = [
-                    (name, value) for name, value in scope["headers"] if name not in admin_header_names
-                ]
-                new_headers.append((ADMIN_ID_HEADER, admin_id.encode("utf-8")))
-                new_headers.append((ADMIN_ROLE_HEADER, role.encode("utf-8")))
-                if email:
-                    new_headers.append((ADMIN_EMAIL_HEADER, email.encode("utf-8")))
-                scope["headers"] = new_headers
+        # Always strip caller-supplied X-Admin-* headers first: Starlette's
+        # Headers.get() returns the FIRST match, so a client could otherwise
+        # send its own X-Admin-Pages and grant itself access.
+        original = scope["headers"]
+        headers = [(name, value) for name, value in original if name not in _ADMIN_HEADER_NAMES]
 
+        auth_header = dict(original).get(b"authorization", b"").decode("latin-1")
+        if auth_header.lower().startswith("bearer ") and auth_header[7:].strip():
+            access = await self._lookup(auth_header[7:].strip())
+            admin_id = access.get("adminId") if isinstance(access, dict) else None
+            if isinstance(admin_id, str) and admin_id:
+                headers.append((ADMIN_ID_HEADER, admin_id.encode("utf-8")))
+                headers.append((ADMIN_ROLES_HEADER, ",".join(_as_str_list(access.get("roles"))).encode("utf-8")))
+                headers.append((ADMIN_PAGES_HEADER, ",".join(_as_str_list(access.get("pages"))).encode("utf-8")))
+                email = access.get("email")
+                if isinstance(email, str) and email:
+                    headers.append((ADMIN_EMAIL_HEADER, email.encode("utf-8")))
+
+        scope["headers"] = headers
         await self.app(scope, receive, send)

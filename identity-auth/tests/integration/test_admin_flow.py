@@ -30,6 +30,11 @@ import pytest
 
 import handlers.admin_auth.login_handler as login_handler
 import handlers.admin_auth.verify_2fa_handler as verify_2fa_handler
+import handlers.admin_me_access_handler as me_access_handler
+import handlers.admin_roles.create_handler as role_create_handler
+import handlers.admin_roles.delete_handler as role_delete_handler
+import handlers.admin_roles.list_handler as role_list_handler
+import handlers.admin_roles.update_handler as role_update_handler
 import handlers.admin_users.composition as admin_users_composition
 import handlers.admin_users.create_handler as create_handler
 import handlers.admin_users.deactivate_handler as deactivate_handler
@@ -39,7 +44,7 @@ import handlers.admin_users.update_handler as update_handler
 from adapters.admin_cognito_adapter import AdminCognitoAdapter
 from adapters.admin_user_repository import SqlAlchemyAdminUserRepository, create_schema
 from domain.admin_exceptions import IncorrectAdminCredentialsError, Invalid2faCodeError
-from domain.admin_models import AdminRole, AdminStatus, AdminTokenBundle, AdminUser
+from domain.admin_models import AdminStatus, AdminTokenBundle, AdminUser
 
 _FIXED_TOTP_CODE = "111111"
 
@@ -54,6 +59,11 @@ def _reset_handler_deps():
         update_handler,
         deactivate_handler,
         reactivate_handler,
+        me_access_handler,
+        role_list_handler,
+        role_create_handler,
+        role_update_handler,
+        role_delete_handler,
     ]
     for m in modules:
         m._deps = None
@@ -113,7 +123,7 @@ def wired_env(admin_cognito_pool, admin_engine, event_bus, fake_redis, monkeypat
     return {"known_passwords": known_passwords, "events": captured_events}
 
 
-def _seed_super_admin(admin_engine, admin_cognito_pool, email="superadmin@milkful.test") -> AdminUser:
+def _seed_super_admin(admin_engine, admin_cognito_pool, email="superadmin@freshoza.in") -> AdminUser:
     """Stands in for scripts/bootstrap_super_admin.py's one-time, human-run
     seeding — see this service's README for why that's not a self-service
     API call (no Super-Admin exists yet to authorize creating one)."""
@@ -125,7 +135,6 @@ def _seed_super_admin(admin_engine, admin_cognito_pool, email="superadmin@milkfu
         UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}],
         MessageAction="SUPPRESS",
     )
-    client.admin_add_user_to_group(UserPoolId=pool_id, Username=email, GroupName="SuperAdmin")
     user = client.admin_get_user(UserPoolId=pool_id, Username=email)
     sub = {a["Name"]: a["Value"] for a in user["UserAttributes"]}["sub"]
 
@@ -136,7 +145,7 @@ def _seed_super_admin(admin_engine, admin_cognito_pool, email="superadmin@milkfu
             cognito_sub=sub,
             name="Bootstrap Super Admin",
             email=email,
-            role=AdminRole.SUPER_ADMIN,
+            roles=["SuperAdmin"],
             status=AdminStatus.PENDING,
             ip_allowlist=[],
             max_concurrent_sessions=None,
@@ -171,7 +180,9 @@ def _authorized_event(body_dict, caller, target_id=None, query=None, method_body
     event = {
         "headers": {"x-request-id": "corr-1"},
         "requestContext": {
-            "authorizer": {"lambda": {"adminId": caller["id"], "email": caller["email"], "role": caller["role"]}}
+            "authorizer": {
+                "lambda": {"adminId": caller["id"], "email": caller["email"], "roles": ",".join(caller["roles"])}
+            }
         },
     }
     if method_body:
@@ -198,11 +209,11 @@ def test_full_admin_journey(wired_env, admin_engine, admin_cognito_pool):
     assert super_admin_tokens["accessToken"]
     assert any(evt[0] == "admin.login.succeeded" for evt in events)
 
-    caller = {"id": super_admin.id, "email": super_admin.email, "role": "SuperAdmin"}
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
 
     # 2. Super-Admin creates a new Ops admin.
     create_resp = create_handler.handler(
-        _authorized_event({"name": "New Ops Admin", "email": "newops@milkful.test", "role": "Ops"}, caller), None
+        _authorized_event({"name": "New Ops Admin", "email": "newops@freshoza.in", "roles": ["Ops"]}, caller), None
     )
     assert create_resp["statusCode"] == 201, create_resp["body"]
     new_admin = json.loads(create_resp["body"])["data"]
@@ -213,17 +224,17 @@ def test_full_admin_journey(wired_env, admin_engine, admin_cognito_pool):
     # transitions Pending -> Active. Simulated here as an out-of-band
     # "admin completed their invitation" step.
     _activate(admin_engine, new_admin["id"])
-    known_passwords["newops@milkful.test"] = "NewOpsPass1!"
+    known_passwords["newops@freshoza.in"] = "NewOpsPass1!"
 
     # 3. The new admin logs in with 2FA.
-    new_admin_verify = _login_and_verify("newops@milkful.test", "NewOpsPass1!")
+    new_admin_verify = _login_and_verify("newops@freshoza.in", "NewOpsPass1!")
     assert new_admin_verify["statusCode"] == 200
 
     # 4. Super-Admin lists admins and finds the new one.
     list_resp = list_handler.handler(_authorized_event(None, caller, query=None, method_body=False), None)
     assert list_resp["statusCode"] == 200
     listed_emails = {item["email"] for item in json.loads(list_resp["body"])["data"]["items"]}
-    assert "newops@milkful.test" in listed_emails
+    assert "newops@freshoza.in" in listed_emails
 
     # 5. Super-Admin deactivates the new admin.
     deactivate_resp = deactivate_handler.handler(
@@ -236,7 +247,7 @@ def test_full_admin_journey(wired_env, admin_engine, admin_cognito_pool):
     # 6. The deactivated admin can no longer log in.
     blocked_login_resp = login_handler.handler(
         {
-            "body": json.dumps({"email": "newops@milkful.test", "password": "NewOpsPass1!"}),
+            "body": json.dumps({"email": "newops@freshoza.in", "password": "NewOpsPass1!"}),
             "headers": {"x-request-id": "corr-blocked"},
         },
         None,
@@ -265,7 +276,7 @@ def test_login_wrong_password_returns_generic_401(wired_env, admin_engine, admin
 def test_login_unknown_email_returns_same_generic_401(wired_env):
     response = login_handler.handler(
         {
-            "body": json.dumps({"email": "nobody@milkful.test", "password": "whatever"}),
+            "body": json.dumps({"email": "nobody@freshoza.in", "password": "whatever"}),
             "headers": {"x-request-id": "corr-1"},
         },
         None,
@@ -329,10 +340,10 @@ def test_2fa_verify_with_expired_challenge_token_returns_distinct_code(wired_env
 
 
 def test_create_admin_forbidden_for_non_super_admin(wired_env, admin_engine, admin_cognito_pool):
-    caller = {"id": "some-ops-admin", "email": "ops@milkful.test", "role": "Ops"}
+    caller = {"id": "some-ops-admin", "email": "ops@freshoza.in", "roles": ["Ops"]}
 
     response = create_handler.handler(
-        _authorized_event({"name": "X", "email": "x@milkful.test", "role": "Ops"}, caller), None
+        _authorized_event({"name": "X", "email": "x@freshoza.in", "roles": ["Ops"]}, caller), None
     )
 
     assert response["statusCode"] == 403
@@ -341,15 +352,15 @@ def test_create_admin_forbidden_for_non_super_admin(wired_env, admin_engine, adm
 def test_create_admin_duplicate_email_returns_409(wired_env, admin_engine, admin_cognito_pool):
     super_admin = _seed_super_admin(admin_engine, admin_cognito_pool)
     _activate(admin_engine, super_admin.id)
-    caller = {"id": super_admin.id, "email": super_admin.email, "role": "SuperAdmin"}
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
 
     first = create_handler.handler(
-        _authorized_event({"name": "First", "email": "dup@milkful.test", "role": "Ops"}, caller), None
+        _authorized_event({"name": "First", "email": "dup@freshoza.in", "roles": ["Ops"]}, caller), None
     )
     assert first["statusCode"] == 201
 
     second = create_handler.handler(
-        _authorized_event({"name": "Second", "email": "dup@milkful.test", "role": "Finance"}, caller), None
+        _authorized_event({"name": "Second", "email": "dup@freshoza.in", "roles": ["Finance"]}, caller), None
     )
     assert second["statusCode"] == 409
 
@@ -357,7 +368,7 @@ def test_create_admin_duplicate_email_returns_409(wired_env, admin_engine, admin
 def test_self_deactivation_returns_400(wired_env, admin_engine, admin_cognito_pool):
     super_admin = _seed_super_admin(admin_engine, admin_cognito_pool)
     _activate(admin_engine, super_admin.id)
-    caller = {"id": super_admin.id, "email": super_admin.email, "role": "SuperAdmin"}
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
 
     response = deactivate_handler.handler(_authorized_event(None, caller, target_id=super_admin.id), None)
 
@@ -370,29 +381,29 @@ def test_update_admin_role_change_forces_relogin_via_global_sign_out(
 ):
     super_admin = _seed_super_admin(admin_engine, admin_cognito_pool)
     _activate(admin_engine, super_admin.id)
-    caller = {"id": super_admin.id, "email": super_admin.email, "role": "SuperAdmin"}
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
 
     create_resp = create_handler.handler(
-        _authorized_event({"name": "Role Change", "email": "rolechange@milkful.test", "role": "Ops"}, caller), None
+        _authorized_event({"name": "Role Change", "email": "rolechange@freshoza.in", "roles": ["Ops"]}, caller), None
     )
     target_id = json.loads(create_resp["body"])["data"]["id"]
 
     update_resp = update_handler.handler(
-        _authorized_event({"role": "Finance"}, caller, target_id=target_id), None
+        _authorized_event({"roles": ["Finance"]}, caller, target_id=target_id), None
     )
 
     assert update_resp["statusCode"] == 200
-    assert json.loads(update_resp["body"])["data"]["role"] == "Finance"
+    assert json.loads(update_resp["body"])["data"]["roles"] == ["Finance"]
     assert any(evt[0] == "admin.role.assigned" for evt in wired_env["events"])
 
 
 def test_reactivate_after_deactivate_requires_new_login(wired_env, admin_engine, admin_cognito_pool):
     super_admin = _seed_super_admin(admin_engine, admin_cognito_pool)
     _activate(admin_engine, super_admin.id)
-    caller = {"id": super_admin.id, "email": super_admin.email, "role": "SuperAdmin"}
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
 
     create_resp = create_handler.handler(
-        _authorized_event({"name": "Reactivate Me", "email": "reactivate@milkful.test", "role": "Ops"}, caller), None
+        _authorized_event({"name": "Reactivate Me", "email": "reactivate@freshoza.in", "roles": ["Ops"]}, caller), None
     )
     target_id = json.loads(create_resp["body"])["data"]["id"]
     _activate(admin_engine, target_id)
@@ -403,3 +414,55 @@ def test_reactivate_after_deactivate_requires_new_login(wired_env, admin_engine,
     assert reactivate_resp["statusCode"] == 200
     assert json.loads(reactivate_resp["body"])["data"]["status"] == "Active"
     assert any(evt[0] == "admin.user.reactivated" for evt in wired_env["events"])
+
+
+def test_custom_role_grants_pages_through_me_access(wired_env, admin_engine, admin_cognito_pool):
+    """End to end: create a role, give a user that role plus Finance, and
+    check /me/access reports the union of their pages; then narrow the
+    role and see access shrink with no re-assignment."""
+    super_admin = _seed_super_admin(admin_engine, admin_cognito_pool)
+    _activate(admin_engine, super_admin.id)
+    caller = {"id": super_admin.id, "email": super_admin.email, "roles": ["SuperAdmin"]}
+
+    role_resp = role_create_handler.handler(
+        _authorized_event({"name": "Warehouse", "pages": ["inventory", "catalog"]}, caller), None
+    )
+    assert role_resp["statusCode"] == 201
+    role = json.loads(role_resp["body"])["data"]
+    assert role["pages"] == ["inventory", "catalog"]
+
+    user_resp = create_handler.handler(
+        _authorized_event(
+            {"name": "Stock Keeper", "email": "stock@freshoza.in", "roles": ["Warehouse", "Finance"]}, caller
+        ),
+        None,
+    )
+    assert user_resp["statusCode"] == 201
+    user = json.loads(user_resp["body"])["data"]
+    assert user["roles"] == ["Finance", "Warehouse"]
+
+    member = {"id": user["id"], "email": user["email"], "roles": user["roles"]}
+    access = json.loads(me_access_handler.handler(_authorized_event(None, member, method_body=False), None)["body"])
+    assert access["data"]["pages"] == ["inventory", "catalog"]
+    assert access["data"]["name"] == "Stock Keeper"
+
+    role_update_handler.handler(_authorized_event({"pages": ["catalog"]}, caller, target_id=role["id"]), None)
+    access = json.loads(me_access_handler.handler(_authorized_event(None, member, method_body=False), None)["body"])
+    assert access["data"]["pages"] == ["catalog"]
+
+    # Still assigned, so it can't be deleted.
+    delete_resp = role_delete_handler.handler(_authorized_event(None, caller, target_id=role["id"]), None)
+    assert delete_resp["statusCode"] == 409
+
+    listed = json.loads(role_list_handler.handler(_authorized_event(None, caller, method_body=False), None)["body"])
+    warehouse = next(r for r in listed["data"]["items"] if r["name"] == "Warehouse")
+    assert warehouse["userCount"] == 1
+    assert [p["key"] for p in listed["data"]["pages"]] == ["customer_accounts", "inventory", "catalog"]
+
+
+def test_role_endpoints_forbidden_for_non_super_admin(wired_env, admin_engine):
+    caller = {"id": "ops-1", "email": "ops@freshoza.in", "roles": ["Ops"]}
+
+    resp = role_list_handler.handler(_authorized_event(None, caller, method_body=False), None)
+
+    assert resp["statusCode"] == 403
