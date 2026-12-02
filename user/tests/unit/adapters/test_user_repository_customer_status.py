@@ -262,3 +262,31 @@ def test_list_cognito_sync_pending_only_returns_flagged_accounts(repository):
 
     assert [a.id for a in pending] == [pending_id]
     assert clean_id not in [a.id for a in pending]
+
+
+def test_get_addresses_returns_every_address_default_first(repository):
+    user_id = repository.register(
+        cognito_sub="sub-addr",
+        mobile="+919876500000",
+        name="Asha",
+        email=None,
+        addresses=[
+            _address(lines=["Flat 4", "Work Tower"], city="Pune", state="Maharashtra", pincode="411001", is_default=False),
+            _address(lines=["12 MG Road"], landmark="Near the park", is_default=True),
+        ],
+        preferred_slot_id=None,
+        consents=[Consent(type="TERMS", accepted_at="2026-07-20T10:00:00Z")],
+        outbox_event_type="UserRegistered",
+        outbox_payload={"userId": "sub-addr"},
+    ).user_id
+
+    addresses = repository.get_addresses(user_id)
+
+    assert [a.is_default for a in addresses] == [True, False]
+    assert addresses[0].lines == ["12 MG Road"]
+    assert addresses[0].landmark == "Near the park"
+    assert (addresses[1].city, addresses[1].pincode) == ("Pune", "411001")
+
+
+def test_get_addresses_for_unknown_customer_is_empty(repository):
+    assert repository.get_addresses("does-not-exist") == []

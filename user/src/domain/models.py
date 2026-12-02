@@ -135,6 +135,8 @@ class CustomerAccount:
     # UserRepositoryPort's own docstring (adapters/interfaces.py).
     cognito_sync_pending: bool = False
     status_history: list[UserStatusHistoryEntry] = field(default_factory=list)
+    # Detail view only: every saved address, default first.
+    addresses: list[Address] = field(default_factory=list)
 
 
 @dataclass

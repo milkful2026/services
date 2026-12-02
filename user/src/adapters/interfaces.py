@@ -93,6 +93,10 @@ class UserRepositoryPort(Protocol):
         """Newest first (spec §4 FR-2)."""
         ...
 
+    def get_addresses(self, customer_id: str) -> list[Address]:
+        """Every saved address for the customer, default first."""
+        ...
+
     def update_customer_status(
         self,
         customer_id: str,
