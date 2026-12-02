@@ -2,6 +2,12 @@
 format) protecting every `/v1/admin/*` route EXCEPT the two pre-auth
 login endpoints (spec FR-5 / §6 point 4).
 
+On allow, the context carries the caller's roles and the portal pages
+they may open (`roles`/`pages`, comma-joined since context values must be
+strings) — resolved live from the role tables, so a role or page-access
+change applies to the very next request. Services enforce page access
+from `pages` (e.g. user service checks `customer_accounts`).
+
 Authorizer result caching is disabled in the CDK stack (TTL=0) per spec
 §11.2's own explicit recommendation — every request re-checks Aurora's
 live status/role/ip_allowlist here rather than trusting a cached
@@ -28,10 +34,12 @@ import uuid
 from sqlalchemy import create_engine
 
 from adapters.admin_jwt_verifier import AdminJwtVerifierAdapter
+from adapters.admin_role_repository import SqlAlchemyAdminRoleRepository
 from adapters.admin_user_repository import SqlAlchemyAdminUserRepository
 from adapters.notification_publisher import EventBridgeNotificationPublisher
 from config.env import get_settings
 from domain.admin_models import AdminStatus
+from domain.admin_roles.role_service import resolve_pages
 from domain.exceptions import IdentityAuthError
 
 logger = logging.getLogger(__name__)
@@ -50,10 +58,11 @@ def _get_deps() -> dict:
     )
     engine = create_engine(settings.admin_database_url)
     repo = SqlAlchemyAdminUserRepository(engine)
+    role_repo = SqlAlchemyAdminRoleRepository(engine)
     publisher = EventBridgeNotificationPublisher(
         settings.event_bus_name, settings.event_source, settings.aws_region
     )
-    _deps = {"verifier": verifier, "repo": repo, "publisher": publisher}
+    _deps = {"verifier": verifier, "repo": repo, "role_repo": role_repo, "publisher": publisher}
     return _deps
 
 
@@ -61,10 +70,15 @@ def _deny() -> dict:
     return {"isAuthorized": False, "context": {}}
 
 
-def _allow(admin) -> dict:
+def _allow(admin, pages: list[str]) -> dict:
     return {
         "isAuthorized": True,
-        "context": {"adminId": admin.id, "email": admin.email, "role": admin.role.value},
+        "context": {
+            "adminId": admin.id,
+            "email": admin.email,
+            "roles": ",".join(admin.roles),
+            "pages": ",".join(pages),
+        },
     }
 
 
@@ -131,4 +145,4 @@ def handler(event: dict, context) -> dict:
         )
         return _deny()
 
-    return _allow(admin)
+    return _allow(admin, resolve_pages(admin, deps["role_repo"]))

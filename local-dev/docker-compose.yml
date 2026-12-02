@@ -74,6 +74,9 @@ services:
       # internal routes.
       LOCAL_DEV_CART_HTTP_URL: http://cart:8004
       LOCAL_DEV_SUBSCRIPTION_HTTP_URL: http://subscription:8008
+      # Admin page access: user/catalog/inventory's local auth shims ask
+      # identity-auth which pages the signed-in admin's roles grant.
+      LOCAL_DEV_IDENTITY_AUTH_HTTP_URL: http://identity-auth:8001
       LOCAL_DEV_ENV_OUTPUT_ROOT: /shared
     volumes:
       - identity-auth-env:/shared/identity-auth

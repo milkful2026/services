@@ -33,9 +33,6 @@ from domain.exceptions import ExternalServiceUnavailableError
 
 logger = logging.getLogger(__name__)
 
-_ALL_GROUPS = ("Ops", "Finance", "Support", "Marketing", "SuperAdmin")
-
-
 class AdminCognitoAdapter:
     def __init__(
         self,
@@ -162,26 +159,6 @@ class AdminCognitoAdapter:
             )
         except ClientError as exc:
             raise self._log_and_wrap("admin_delete_user", exc) from exc
-
-    def set_group(self, email: str, role: str) -> None:
-        """Ensures Cognito group membership mirrors exactly one role
-        (spec §11.3 — Aurora's `role` column and Cognito Group membership
-        are two sources of truth kept in sync on every role change)."""
-        try:
-            for group in _ALL_GROUPS:
-                if group == role:
-                    continue
-                # AdminRemoveUserFromGroup on a group the user isn't a
-                # member of is a documented no-op in real Cognito, not an
-                # error — no need to check membership first.
-                self._client.admin_remove_user_from_group(
-                    UserPoolId=self._user_pool_id, Username=email, GroupName=group
-                )
-            self._client.admin_add_user_to_group(
-                UserPoolId=self._user_pool_id, Username=email, GroupName=role
-            )
-        except ClientError as exc:
-            raise self._log_and_wrap("set_group", exc) from exc
 
     def global_sign_out(self, email: str) -> None:
         """Spec FR-4 deactivate — AdminUserGlobalSignOut revokes every

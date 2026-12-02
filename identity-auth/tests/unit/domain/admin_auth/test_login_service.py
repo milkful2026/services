@@ -16,7 +16,7 @@ from domain.admin_exceptions import (
     Invalid2faCodeError,
 )
 from domain.admin_auth.login_service import AdminLoginService
-from domain.admin_models import AdminRole, AdminStatus, AdminTokenBundle, AdminUser, LoginChallenge
+from domain.admin_models import AdminStatus, AdminTokenBundle, AdminUser, LoginChallenge
 
 
 class FakeAdminRepo:
@@ -123,8 +123,8 @@ def _admin(**overrides) -> AdminUser:
         id=str(uuid.uuid4()),
         cognito_sub="sub-1",
         name="Priya",
-        email="priya@milkful.test",
-        role=AdminRole.OPS,
+        email="priya@freshoza.in",
+        roles=["Ops"],
         status=AdminStatus.ACTIVE,
         ip_allowlist=[],
         max_concurrent_sessions=None,
@@ -153,7 +153,7 @@ def service(deps):
 
 def test_login_password_unknown_email_raises_generic_401_no_event(service, deps):
     with pytest.raises(IncorrectAdminCredentialsError):
-        service.login_password("nobody@milkful.test", "whatever", "corr-1")
+        service.login_password("nobody@freshoza.in", "whatever", "corr-1")
 
     assert deps["event_publisher"].events == []
 
@@ -162,14 +162,14 @@ def test_login_password_pending_account_raises_pending_error(service, deps):
     deps["admin_repo"].add(_admin(status=AdminStatus.PENDING))
 
     with pytest.raises(AdminAccountPendingError):
-        service.login_password("priya@milkful.test", "pw", "corr-1")
+        service.login_password("priya@freshoza.in", "pw", "corr-1")
 
 
 def test_login_password_deactivated_account_raises_deactivated_error(service, deps):
     deps["admin_repo"].add(_admin(status=AdminStatus.DEACTIVATED))
 
     with pytest.raises(AdminAccountDeactivatedError):
-        service.login_password("priya@milkful.test", "pw", "corr-1")
+        service.login_password("priya@freshoza.in", "pw", "corr-1")
 
 
 def test_login_password_wrong_password_emits_failed_event(service, deps):
@@ -223,7 +223,7 @@ def test_verify_2fa_success_returns_tokens_and_emits_event(service, deps):
     assert token not in deps["challenge_store"].challenges  # consumed
     assert (
         "admin.login.succeeded",
-        {"adminId": admin.id, "email": admin.email, "role": "Ops"},
+        {"adminId": admin.id, "email": admin.email, "roles": ["Ops"]},
         "corr-1",
     ) in deps["event_publisher"].events
 

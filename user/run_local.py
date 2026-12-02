@@ -55,34 +55,45 @@ ROUTES = {
 # handlers/admin_context.py's own module docstring).
 #
 # Locally, that real authorizer can't be reused as-is: it resolves the
-# caller's role from identity-auth's OWN Aurora `admin_user` table (see
-# identity-auth/src/handlers/admin_authorizer_handler.py — role is a DB
-# lookup by cognito_sub, never a JWT claim), which this process has no
-# connection to, and importing identity-auth's `src/` here would be the
-# first cross-service Python import in this codebase (every other
-# service-to-service local-dev need goes through `shared/` or an HTTP
-# call, never a sibling service's `src/` — see this file's own sys.path
-# setup above). Rather than wire a fragile second DB connection purely
-# for local-dev, `_local_admin_authorizer` below is a deliberately small
-# stand-in: it only checks that a bearer token was presented (decoded
-# unsigned by _lambda_local_server.py's shim, same trust model already
-# documented there) and grants a fixed local-dev "SuperAdmin" role — it
-# does not verify a real admin session or role the way production does.
-# Flagged in the PR description as a local-dev-only simplification, not a
-# security decision.
+# caller's roles and pages from identity-auth's OWN database, which this
+# process has no connection to, and importing identity-auth's `src/` here
+# would be the first cross-service Python import in this codebase. So
+# `_local_admin_authorizer` asks identity-auth over HTTP instead
+# (GET /v1/admin/me/access with the caller's bearer token — identity-auth
+# runs its real authorizer in front of it), and hands the answer to the
+# handlers in the same {adminId, email, roles, pages} shape production's
+# authorizer context has. Local access therefore follows the real roles
+# and pages configured in the portal.
+from _admin_access_local import fetch_admin_access  # noqa: E402
+
+_LOCAL_ADMIN_ACCESS_URL = os.environ.get(
+    "USER_LOCAL_ADMIN_ACCESS_URL", "http://localhost:8001/v1/admin/me/access"
+)
+
+
 def _local_admin_authorizer(event: dict, context) -> dict:
-    claims = (
-        (event.get("requestContext") or {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
-    )
-    admin_sub = claims.get("sub")
-    if not admin_sub:
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    auth_header = headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
         return {"isAuthorized": False, "context": {}}
+    access = fetch_admin_access(_LOCAL_ADMIN_ACCESS_URL, auth_header[len("bearer ") :].strip())
+    admin_id = access.get("adminId") if isinstance(access, dict) else None
+    if not isinstance(admin_id, str) or not admin_id:
+        # Rejected token, unreachable identity-auth, or an unexpected answer:
+        # deny cleanly rather than 500.
+        return {"isAuthorized": False, "context": {}}
+
+    def _str_list(value) -> list[str]:
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    email = access.get("email")
     return {
         "isAuthorized": True,
         "context": {
-            "adminId": admin_sub,
-            "email": claims.get("email", "local-admin@milkful.test"),
-            "role": "SuperAdmin",
+            "adminId": admin_id,
+            "email": email if isinstance(email, str) else None,
+            "roles": ",".join(_str_list(access.get("roles"))),
+            "pages": ",".join(_str_list(access.get("pages"))),
         },
     }
 

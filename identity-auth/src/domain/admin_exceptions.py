@@ -131,3 +131,62 @@ class AdminAuthenticationError(IdentityAuthError):
 
     def __init__(self, message: str = "Authentication required", details: dict[str, Any] | None = None) -> None:
         super().__init__(message, details)
+
+
+# --- Role-based page access (admin RBAC v2) ---------------------------------
+
+
+class InvalidPageError(AdminValidationError):
+    error_code = "INVALID_PAGE"
+
+
+class AdminRoleNotFoundError(IdentityAuthError):
+    error_code = "ROLE_NOT_FOUND"
+    http_status = 404
+
+    def __init__(self, message: str = "Role not found") -> None:
+        super().__init__(message)
+
+
+class AdminRoleNameExistsError(IdentityAuthError):
+    error_code = "ROLE_NAME_EXISTS"
+    http_status = 409
+
+    def __init__(self, message: str = "A role with this name already exists") -> None:
+        super().__init__(message)
+
+
+class SystemRoleImmutableError(IdentityAuthError):
+    """The SuperAdmin role is a built-in: it always has every page and
+    can never be renamed, re-scoped or deleted — otherwise a single edit
+    could lock every admin out of user/role management for good."""
+
+    error_code = "SYSTEM_ROLE_IMMUTABLE"
+    http_status = 409
+
+    def __init__(self, message: str = "The SuperAdmin role cannot be changed or deleted") -> None:
+        super().__init__(message)
+
+
+class AdminRoleInUseError(IdentityAuthError):
+    error_code = "ROLE_IN_USE"
+    http_status = 409
+
+    def __init__(self, message: str = "This role is still assigned to one or more users") -> None:
+        super().__init__(message)
+
+
+class SelfRoleChangeError(IdentityAuthError):
+    error_code = "SELF_ROLE_CHANGE_NOT_ALLOWED"
+    http_status = 400
+
+    def __init__(self, message: str = "You cannot change your own roles") -> None:
+        super().__init__(message)
+
+
+class LastSuperAdminError(IdentityAuthError):
+    error_code = "LAST_SUPER_ADMIN"
+    http_status = 409
+
+    def __init__(self, message: str = "At least one active SuperAdmin must remain") -> None:
+        super().__init__(message)

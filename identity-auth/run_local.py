@@ -59,9 +59,17 @@ ROUTES = {
 #
 #   1. The admin login/2FA flow's Cognito adapter (real MFA challenge)
 #   2. The admin authorizer's JWT verifier (real JWKS signature check)
+from _admin_local_dev import LocalDevAdminCognitoAdapter, LocalDevUnsignedJwtVerifier  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+
 import handlers.admin_auth.login_handler as admin_login_handler  # noqa: E402
 import handlers.admin_auth.verify_2fa_handler as admin_verify_2fa_handler  # noqa: E402
 import handlers.admin_authorizer_handler as admin_authorizer_handler  # noqa: E402
+import handlers.admin_me_access_handler as admin_me_access_handler  # noqa: E402
+import handlers.admin_roles.create_handler as admin_role_create_handler  # noqa: E402
+import handlers.admin_roles.delete_handler as admin_role_delete_handler  # noqa: E402
+import handlers.admin_roles.list_handler as admin_role_list_handler  # noqa: E402
+import handlers.admin_roles.update_handler as admin_role_update_handler  # noqa: E402
 import handlers.admin_users.create_handler as admin_create_handler  # noqa: E402
 import handlers.admin_users.deactivate_handler as admin_deactivate_handler  # noqa: E402
 import handlers.admin_users.list_handler as admin_list_handler  # noqa: E402
@@ -70,19 +78,18 @@ import handlers.admin_users.update_handler as admin_update_handler  # noqa: E402
 from adapters.admin_challenge_store_adapter import AdminChallengeStoreAdapter  # noqa: E402
 from adapters.admin_cognito_adapter import AdminCognitoAdapter  # noqa: E402
 from adapters.admin_lockout_adapter import AdminLockoutAdapter  # noqa: E402
+from adapters.admin_role_repository import SqlAlchemyAdminRoleRepository  # noqa: E402
 from adapters.admin_session_registry import AdminSessionRegistryAdapter  # noqa: E402
 from adapters.admin_user_repository import SqlAlchemyAdminUserRepository  # noqa: E402
 from adapters.notification_publisher import EventBridgeNotificationPublisher  # noqa: E402
 from adapters.rate_limit_adapter import build_redis_client  # noqa: E402
 from config.env import get_settings  # noqa: E402
 from domain.admin_auth.login_service import AdminLoginService  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
-
-from _admin_local_dev import LocalDevAdminCognitoAdapter, LocalDevUnsignedJwtVerifier  # noqa: E402
 
 _settings = get_settings()
 _admin_engine = create_engine(_settings.admin_database_url)
 _admin_repo = SqlAlchemyAdminUserRepository(_admin_engine)
+_admin_role_repo = SqlAlchemyAdminRoleRepository(_admin_engine)
 _admin_redis = build_redis_client(_settings.redis_host, _settings.redis_port, _settings.redis_use_tls)
 _admin_publisher = EventBridgeNotificationPublisher(
     _settings.event_bus_name, _settings.event_source, _settings.aws_region
@@ -118,6 +125,7 @@ admin_verify_2fa_handler._deps = {"login_service": _local_admin_login_service}
 admin_authorizer_handler._deps = {
     "verifier": LocalDevUnsignedJwtVerifier(),
     "repo": _admin_repo,
+    "role_repo": _admin_role_repo,
     "publisher": _admin_publisher,
 }
 
@@ -134,6 +142,16 @@ ROUTES.update(
         ),
         ("POST", "/v1/admin/users/{id}/reactivate"): (
             admin_reactivate_handler.handler,
+            admin_authorizer_handler.handler,
+        ),
+        # Role-based page access. Catalog, inventory and user service's
+        # local auth shims also call /me/access to learn a caller's pages.
+        ("GET", "/v1/admin/me/access"): (admin_me_access_handler.handler, admin_authorizer_handler.handler),
+        ("GET", "/v1/admin/roles"): (admin_role_list_handler.handler, admin_authorizer_handler.handler),
+        ("POST", "/v1/admin/roles"): (admin_role_create_handler.handler, admin_authorizer_handler.handler),
+        ("PATCH", "/v1/admin/roles/{id}"): (admin_role_update_handler.handler, admin_authorizer_handler.handler),
+        ("DELETE", "/v1/admin/roles/{id}"): (
+            admin_role_delete_handler.handler,
             admin_authorizer_handler.handler,
         ),
     }

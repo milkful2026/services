@@ -4,7 +4,7 @@ import pytest
 
 import handlers.admin_users.deactivate_handler as deactivate_handler
 from domain.admin_exceptions import SelfDeactivationError
-from domain.admin_models import AdminRole, AdminStatus, AdminUser
+from domain.admin_models import AdminStatus, AdminUser
 
 
 class FakeUserService:
@@ -31,14 +31,14 @@ def _event(target_id="target-1", caller_id="caller-1"):
     return {
         "headers": {"x-request-id": "corr-1"},
         "pathParameters": {"id": target_id},
-        "requestContext": {"authorizer": {"lambda": {"adminId": caller_id, "email": "c@milkful.test", "role": "SuperAdmin"}}},
+        "requestContext": {"authorizer": {"lambda": {"adminId": caller_id, "email": "c@freshoza.in", "roles": "SuperAdmin"}}},
     }
 
 
 def _admin() -> AdminUser:
     return AdminUser(
-        id="target-1", cognito_sub="sub-1", name="A", email="a@milkful.test",
-        role=AdminRole.OPS, status=AdminStatus.DEACTIVATED, ip_allowlist=[], max_concurrent_sessions=None, created_by=None,
+        id="target-1", cognito_sub="sub-1", name="A", email="a@freshoza.in",
+        roles=["Ops"], status=AdminStatus.DEACTIVATED, ip_allowlist=[], max_concurrent_sessions=None, created_by=None,
     )
 
 

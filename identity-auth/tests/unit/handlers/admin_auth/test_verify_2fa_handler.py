@@ -3,7 +3,11 @@ import json
 import pytest
 
 import handlers.admin_auth.verify_2fa_handler as verify_2fa_handler
-from domain.admin_exceptions import AdminAccountLockedError, ChallengeExpiredError, Invalid2faCodeError
+from domain.admin_exceptions import (
+    AdminAccountLockedError,
+    ChallengeExpiredError,
+    Invalid2faCodeError,
+)
 from domain.admin_models import AdminTokenBundle
 
 

@@ -10,11 +10,11 @@ from domain.admin_models import AdminUser, AdminUserPage
 class AdminCreateUserRequest(BaseModel):
     name: str
     email: str
-    role: str
+    roles: list[str]
 
 
 class AdminUpdateUserRequest(BaseModel):
-    role: str | None = None
+    roles: list[str] | None = None
     ip_allowlist: list[str] | None = Field(default=None, alias="ipAllowlist")
     max_concurrent_sessions: int | None = Field(default=None, alias="maxConcurrentSessions")
 
@@ -26,7 +26,7 @@ def admin_to_dict(admin: AdminUser) -> dict:
         "id": admin.id,
         "name": admin.name,
         "email": admin.email,
-        "role": admin.role.value,
+        "roles": admin.roles,
         "status": admin.status.value,
         "ipAllowlist": admin.ip_allowlist,
         "maxConcurrentSessions": admin.max_concurrent_sessions,

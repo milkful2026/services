@@ -6,6 +6,7 @@ five times (same reasoning as services/user's own composition.py)."""
 from sqlalchemy import create_engine
 
 from adapters.admin_cognito_adapter import AdminCognitoAdapter
+from adapters.admin_role_repository import SqlAlchemyAdminRoleRepository
 from adapters.admin_session_registry import AdminSessionRegistryAdapter
 from adapters.admin_user_repository import SqlAlchemyAdminUserRepository
 from adapters.notification_publisher import EventBridgeNotificationPublisher
@@ -25,4 +26,5 @@ def build_admin_user_service(settings: Settings) -> AdminUserService:
     publisher = EventBridgeNotificationPublisher(
         settings.event_bus_name, settings.event_source, settings.aws_region
     )
-    return AdminUserService(admin_repo, cognito, session_registry, publisher)
+    role_repo = SqlAlchemyAdminRoleRepository(engine)
+    return AdminUserService(admin_repo, cognito, session_registry, publisher, role_repo)

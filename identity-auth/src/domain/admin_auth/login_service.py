@@ -158,7 +158,7 @@ class AdminLoginService:
 
         self._event_publisher.publish_admin_event(
             "admin.login.succeeded",
-            {"adminId": admin.id, "email": admin.email, "role": admin.role.value},
+            {"adminId": admin.id, "email": admin.email, "roles": admin.roles},
             correlation_id,
         )
         return tokens

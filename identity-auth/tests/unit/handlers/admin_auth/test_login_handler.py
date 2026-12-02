@@ -37,7 +37,7 @@ def _event(body: dict) -> dict:
 def test_login_success_returns_challenge_token():
     login_handler._deps = {"login_service": FakeLoginService(token="tok-abc"), "settings": FakeSettings()}
 
-    response = login_handler.handler(_event({"email": "admin@milkful.test", "password": "pw"}), None)
+    response = login_handler.handler(_event({"email": "admin@freshoza.in", "password": "pw"}), None)
 
     assert response["statusCode"] == 200
     data = json.loads(response["body"])["data"]
@@ -51,7 +51,7 @@ def test_login_wrong_credentials_returns_generic_401():
         "settings": FakeSettings(),
     }
 
-    response = login_handler.handler(_event({"email": "admin@milkful.test", "password": "wrong"}), None)
+    response = login_handler.handler(_event({"email": "admin@freshoza.in", "password": "wrong"}), None)
 
     assert response["statusCode"] == 401
     body = json.loads(response["body"])
@@ -65,7 +65,7 @@ def test_login_pending_account_returns_403():
         "settings": FakeSettings(),
     }
 
-    response = login_handler.handler(_event({"email": "pending@milkful.test", "password": "pw"}), None)
+    response = login_handler.handler(_event({"email": "pending@freshoza.in", "password": "pw"}), None)
 
     assert response["statusCode"] == 403
     assert json.loads(response["body"])["data"]["errorCode"] == "ADMIN_ACCOUNT_PENDING"
@@ -74,6 +74,6 @@ def test_login_pending_account_returns_403():
 def test_login_missing_fields_returns_validation_error():
     login_handler._deps = {"login_service": FakeLoginService(), "settings": FakeSettings()}
 
-    response = login_handler.handler(_event({"email": "admin@milkful.test"}), None)
+    response = login_handler.handler(_event({"email": "admin@freshoza.in"}), None)
 
     assert response["statusCode"] == 400

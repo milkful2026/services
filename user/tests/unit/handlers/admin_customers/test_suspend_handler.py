@@ -53,7 +53,7 @@ def _event(body: dict, customer_id: str = "cust-1", admin_id: str = "admin-1") -
         "headers": {"x-request-id": "corr-1"},
         "pathParameters": {"id": customer_id},
         "requestContext": {
-            "authorizer": {"lambda": {"adminId": admin_id, "email": "a@x.com", "role": "Ops"}}
+            "authorizer": {"lambda": {"adminId": admin_id, "email": "a@x.com", "roles": "Ops", "pages": "customer_accounts,inventory"}}
         },
     }
 
@@ -77,6 +77,17 @@ def test_suspend_handler_missing_authorizer_context_is_401():
 
     response = suspend_handler.handler(event, None)
     assert response["statusCode"] == 401
+
+
+def test_suspend_handler_without_customer_accounts_page_is_403_and_does_nothing():
+    service = _inject()
+    event = _event({"reason": "fraud", "until": "2026-12-01"})
+    event["requestContext"]["authorizer"]["lambda"]["pages"] = "inventory"
+
+    response = suspend_handler.handler(event, None)
+
+    assert response["statusCode"] == 403
+    assert service.calls == []
 
 
 def test_suspend_handler_missing_path_id_is_error():

@@ -13,7 +13,7 @@ def test_put_then_get_round_trips(store):
     challenge = LoginChallenge(
         challenge_token="tok-1",
         admin_id="admin-1",
-        email="a@milkful.test",
+        email="a@freshoza.in",
         cognito_session="session-1",
         expires_at=0,
     )
@@ -23,7 +23,7 @@ def test_put_then_get_round_trips(store):
 
     assert found is not None
     assert found.admin_id == "admin-1"
-    assert found.email == "a@milkful.test"
+    assert found.email == "a@freshoza.in"
     assert found.cognito_session == "session-1"
 
 
@@ -33,7 +33,7 @@ def test_get_returns_none_for_unknown_token(store):
 
 def test_consume_deletes_the_challenge(store):
     challenge = LoginChallenge(
-        challenge_token="tok-1", admin_id="admin-1", email="a@milkful.test", cognito_session="s", expires_at=0
+        challenge_token="tok-1", admin_id="admin-1", email="a@freshoza.in", cognito_session="s", expires_at=0
     )
     store.put(challenge, ttl_seconds=300)
 
@@ -44,7 +44,7 @@ def test_consume_deletes_the_challenge(store):
 
 def test_put_sets_a_ttl_on_the_key(store, fake_redis):
     challenge = LoginChallenge(
-        challenge_token="tok-1", admin_id="admin-1", email="a@milkful.test", cognito_session="s", expires_at=0
+        challenge_token="tok-1", admin_id="admin-1", email="a@freshoza.in", cognito_session="s", expires_at=0
     )
     store.put(challenge, ttl_seconds=300)
 

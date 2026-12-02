@@ -20,13 +20,14 @@ from domain.models import AuditLogEntry, Page, Stock, StockBatch, StockState, St
 from handlers.app import app
 from handlers.dependencies import get_inventory_stock_service
 
-OPS_HEADERS = {"X-Admin-Id": "admin-1", "X-Admin-Email": "ops@milkful.test", "X-Admin-Role": "Ops"}
+OPS_HEADERS = {"X-Admin-Id": "admin-1", "X-Admin-Email": "ops@freshoza.in", "X-Admin-Roles": "Ops", "X-Admin-Pages": "customer_accounts,inventory,catalog"}
 SUPER_ADMIN_HEADERS = {
     "X-Admin-Id": "admin-3",
-    "X-Admin-Email": "superadmin@milkful.test",
-    "X-Admin-Role": "SuperAdmin",
+    "X-Admin-Email": "superadmin@freshoza.in",
+    "X-Admin-Roles": "SuperAdmin",
+    "X-Admin-Pages": "customer_accounts,inventory,catalog,users,roles",
 }
-NON_OPS_HEADERS = {"X-Admin-Id": "admin-2", "X-Admin-Email": "support@milkful.test", "X-Admin-Role": "Support"}
+NON_OPS_HEADERS = {"X-Admin-Id": "admin-2", "X-Admin-Email": "support@freshoza.in", "X-Admin-Roles": "Support", "X-Admin-Pages": ""}
 
 
 class FakeService:

@@ -19,7 +19,7 @@ def test_dry_run_makes_no_changes_and_returns_zero(capsys):
     exit_code = bootstrap_super_admin.main(
         [
             "--email",
-            "superadmin@milkful.test",
+            "superadmin@freshoza.in",
             "--name",
             "First Super Admin",
             "--admin-pool-id",
@@ -41,7 +41,7 @@ def test_dry_run_with_set_password_makes_no_changes(capsys):
     exit_code = bootstrap_super_admin.main(
         [
             "--email",
-            "superadmin@milkful.test",
+            "superadmin@freshoza.in",
             "--name",
             "First Super Admin",
             "--admin-pool-id",
@@ -61,7 +61,7 @@ def test_dry_run_with_set_password_makes_no_changes(capsys):
 
 def test_missing_required_argument_exits_nonzero():
     with pytest.raises(SystemExit):
-        bootstrap_super_admin.main(["--email", "x@milkful.test"])
+        bootstrap_super_admin.main(["--email", "x@freshoza.in"])
 
 
 def test_dry_run_does_not_require_boto3_credentials_or_db(monkeypatch, capsys):
@@ -73,7 +73,7 @@ def test_dry_run_does_not_require_boto3_credentials_or_db(monkeypatch, capsys):
     exit_code = bootstrap_super_admin.main(
         [
             "--email",
-            "x@milkful.test",
+            "x@freshoza.in",
             "--name",
             "X",
             "--admin-pool-id",
