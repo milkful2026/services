@@ -79,6 +79,39 @@ class UserProfile:
     # MA-135 FR-6 — the whole default address as saved from the onboarding
     # Google Maps / Places screen; None when no default address is set.
     default_address: Address | None = None
+    # Profile editing: the app needs these to show what it's editing.
+    email: str | None = None
+    addresses: list[Address] = field(default_factory=list)  # default first
+
+
+class ProfileChangeField(StrEnum):
+    NAME = "name"
+    EMAIL = "email"
+    ADDRESS = "address"
+
+
+class ProfileChangeType(StrEnum):
+    UPDATED = "UPDATED"
+    ADDED = "ADDED"
+    REMOVED = "REMOVED"
+    DEFAULT_CHANGED = "DEFAULT_CHANGED"
+
+
+@dataclass
+class ProfileChange:
+    """One row of a customer's profile history: what changed, the old
+    value snapshot and the new one. name/email values are {"value": ...};
+    address values are the full address snapshot (None for the side that
+    doesn't exist: old on ADDED, new on REMOVED)."""
+
+    id: str
+    user_id: str
+    field: str
+    change_type: str
+    old_value: dict | None
+    new_value: dict | None
+    address_id: str | None = None
+    changed_at: datetime | None = None
 
 
 # --- MA-139: Customer Account Status --------------------------------------
@@ -137,6 +170,8 @@ class CustomerAccount:
     status_history: list[UserStatusHistoryEntry] = field(default_factory=list)
     # Detail view only: every saved address, default first.
     addresses: list[Address] = field(default_factory=list)
+    # Detail view only: profile changes made from the app, newest first.
+    profile_history: list[ProfileChange] = field(default_factory=list)
 
 
 @dataclass

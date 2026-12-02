@@ -172,6 +172,29 @@ class UserStack(Stack):
         get_me_fn = lambda_.Function(
             self, "GetMeFunction", handler="handlers.get_me_handler.handler", **common_lambda_kwargs
         )
+        # Profile editing from the mobile app (consumer JWT authorizer).
+        profile_fns = {
+            "update_profile": lambda_.Function(
+                self, "UpdateProfileFunction",
+                handler="handlers.my_profile.update_profile_handler.handler", **common_lambda_kwargs,
+            ),
+            "add_address": lambda_.Function(
+                self, "AddAddressFunction",
+                handler="handlers.my_profile.add_address_handler.handler", **common_lambda_kwargs,
+            ),
+            "update_address": lambda_.Function(
+                self, "UpdateAddressFunction",
+                handler="handlers.my_profile.update_address_handler.handler", **common_lambda_kwargs,
+            ),
+            "delete_address": lambda_.Function(
+                self, "DeleteAddressFunction",
+                handler="handlers.my_profile.delete_address_handler.handler", **common_lambda_kwargs,
+            ),
+            "set_default_address": lambda_.Function(
+                self, "SetDefaultAddressFunction",
+                handler="handlers.my_profile.set_default_address_handler.handler", **common_lambda_kwargs,
+            ),
+        }
         address_state_fn = lambda_.Function(
             self,
             "InternalAddressStateFunction",
@@ -241,6 +264,7 @@ class UserStack(Stack):
             get_me_fn,
             address_state_fn,
             *admin_customer_fns,
+            *profile_fns.values(),
         ):
             secret.grant_read(fn)
 
@@ -257,6 +281,7 @@ class UserStack(Stack):
             admin_customers_reactivate_fn=admin_customers_reactivate_fn,
             admin_customers_bulk_status_fn=admin_customers_bulk_status_fn,
             admin_authorizer_fn_arn=admin_authorizer_fn_arn,
+            profile_fns=profile_fns,
         )
         self._grant_internal_callers(http_api, internal_caller_role_arns)
         self._build_outbox_scheduler(outbox_publisher_fn)
@@ -354,6 +379,7 @@ class UserStack(Stack):
         admin_customers_reactivate_fn: lambda_.Function,
         admin_customers_bulk_status_fn: lambda_.Function,
         admin_authorizer_fn_arn: str,
+        profile_fns: dict[str, lambda_.Function],
     ) -> apigwv2.HttpApi:
         issuer = f"https://cognito-idp.{self.region}.amazonaws.com/{self._cognito_user_pool_id}"
         authorizer = apigwv2_authorizers.HttpJwtAuthorizer(
@@ -381,6 +407,21 @@ class UserStack(Stack):
             integration=apigwv2_integrations.HttpLambdaIntegration("GetMeIntegration", get_me_fn),
             authorizer=authorizer,
         )
+        # Profile editing: same consumer JWT authorizer as GET /users/me.
+        for path, method, key in (
+            ("/users/me", apigwv2.HttpMethod.PATCH, "update_profile"),
+            ("/users/me/addresses", apigwv2.HttpMethod.POST, "add_address"),
+            ("/users/me/addresses/{id}", apigwv2.HttpMethod.PATCH, "update_address"),
+            ("/users/me/addresses/{id}", apigwv2.HttpMethod.DELETE, "delete_address"),
+            ("/users/me/addresses/{id}/default", apigwv2.HttpMethod.POST, "set_default_address"),
+        ):
+            fn = profile_fns[key]
+            http_api.add_routes(
+                path=path,
+                methods=[method],
+                integration=apigwv2_integrations.HttpLambdaIntegration(f"{fn.node.id}Integration", fn),
+                authorizer=authorizer,
+            )
         # MA-96: internal, service-to-service only — IAM (SigV4), not the
         # Cognito JWT authorizer every public route above uses. See the
         # module docstring's point 7 and internal_address_state_handler.py

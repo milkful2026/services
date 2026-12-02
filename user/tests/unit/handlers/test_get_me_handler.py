@@ -68,6 +68,9 @@ def test_get_me_success_returns_profile():
         # The fake profile carries no Address object — MA-135 FR-6's
         # populated shape is covered by the registration-flow integration test.
         "defaultAddress": None,
+        # Profile editing fields (additive).
+        "email": None,
+        "addresses": [],
     }
     assert service.calls == ["sub-123"]
 

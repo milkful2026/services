@@ -6,7 +6,14 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from domain.models import Address, BulkStatusResult, CustomerAccount, CustomerPage, UserStatusHistoryEntry
+from domain.models import (
+    Address,
+    BulkStatusResult,
+    CustomerAccount,
+    CustomerPage,
+    ProfileChange,
+    UserStatusHistoryEntry,
+)
 
 
 class SuspendRequest(BaseModel):
@@ -76,6 +83,18 @@ def serialize_address(address: Address) -> dict[str, Any]:
     }
 
 
+def serialize_profile_change(change: ProfileChange) -> dict[str, Any]:
+    return {
+        "id": change.id,
+        "field": change.field,
+        "changeType": change.change_type,
+        "addressId": change.address_id,
+        "oldValue": change.old_value,
+        "newValue": change.new_value,
+        "changedAt": change.changed_at.isoformat() if change.changed_at else None,
+    }
+
+
 def serialize_customer_detail(account: CustomerAccount) -> dict[str, Any]:
     """Spec §4 FR-2 — the account's current profile plus its full
     user_status_history, newest first (the repository already orders it
@@ -84,6 +103,7 @@ def serialize_customer_detail(account: CustomerAccount) -> dict[str, Any]:
     detail["suspendedUntil"] = account.suspended_until.isoformat() if account.suspended_until else None
     detail["statusHistory"] = [serialize_status_history_entry(e) for e in account.status_history]
     detail["addresses"] = [serialize_address(a) for a in account.addresses]
+    detail["profileHistory"] = [serialize_profile_change(c) for c in account.profile_history]
     return detail
 
 

@@ -48,6 +48,22 @@ class ExternalServiceUnavailableError(UserServiceError):
 # --- MA-139: Customer Account Status --------------------------------------
 
 
+class AddressNotFoundError(UserServiceError):
+    """The address doesn't exist or belongs to someone else (deliberately
+    the same answer, so ids can't be probed)."""
+
+    error_code = "ADDRESS_NOT_FOUND"
+    http_status = 404
+
+
+class DefaultAddressDeleteError(UserServiceError):
+    """The default address can't be deleted; another address must be made
+    the default first (a customer always keeps one delivery address)."""
+
+    error_code = "CANNOT_DELETE_DEFAULT_ADDRESS"
+    http_status = 409
+
+
 class CustomerNotFoundError(UserServiceError):
     """No `users` row for the given admin-supplied customer id (MA-139
     §4 FR-2) — a clean 404, not a 500."""
