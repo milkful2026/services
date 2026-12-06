@@ -115,6 +115,23 @@ class UserStack(Stack):
         db_cluster, db_security_group = self._build_database(vpc)
 
         execution_role = self._build_execution_role(db_cluster)
+        # Admin "add customer" is the only function allowed to create (and,
+        # on a failed add, remove) customer logins, so it gets its own role:
+        # the shared one, used by public routes too, never can.
+        create_customer_role = self._build_execution_role(db_cluster, "AdminCustomersCreateRole")
+        create_customer_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "cognito-idp:AdminGetUser",
+                    "cognito-idp:AdminCreateUser",
+                    "cognito-idp:AdminDeleteUser",
+                ],
+                resources=[
+                    f"arn:aws:cognito-idp:{self.region}:{self.account}"
+                    f":userpool/{cognito_user_pool_id}"
+                ],
+            )
+        )
         lambda_security_group = ec2.SecurityGroup(
             self, "LambdaSecurityGroup", vpc=vpc, description="User service Lambdas"
         )
@@ -239,6 +256,18 @@ class UserStack(Stack):
             handler="handlers.admin_customers.bulk_status_handler.handler",
             **common_lambda_kwargs,
         )
+        # More sequential calls than any other handler (Inventory, several
+        # Cognito calls, the DB): a longer timeout than the shared 10s.
+        admin_customers_create_fn = lambda_.Function(
+            self,
+            "AdminCustomersCreateFunction",
+            handler="handlers.admin_customers.create_handler.handler",
+            **{
+                **common_lambda_kwargs,
+                "role": create_customer_role,
+                "timeout": Duration.seconds(30),
+            },
+        )
         # MA-139 FR-7 — scheduled daily sweep, not an HTTP route.
         suspension_sweep_fn = lambda_.Function(
             self,
@@ -254,6 +283,7 @@ class UserStack(Stack):
             admin_customers_deactivate_fn,
             admin_customers_reactivate_fn,
             admin_customers_bulk_status_fn,
+            admin_customers_create_fn,
             suspension_sweep_fn,
         )
 
@@ -280,6 +310,7 @@ class UserStack(Stack):
             admin_customers_deactivate_fn=admin_customers_deactivate_fn,
             admin_customers_reactivate_fn=admin_customers_reactivate_fn,
             admin_customers_bulk_status_fn=admin_customers_bulk_status_fn,
+            admin_customers_create_fn=admin_customers_create_fn,
             admin_authorizer_fn_arn=admin_authorizer_fn_arn,
             profile_fns=profile_fns,
         )
@@ -322,10 +353,12 @@ class UserStack(Stack):
         )
         return cluster, security_group
 
-    def _build_execution_role(self, db_cluster: rds.DatabaseCluster) -> iam.Role:
+    def _build_execution_role(
+        self, db_cluster: rds.DatabaseCluster, construct_id: str = "UserExecutionRole"
+    ) -> iam.Role:
         role = iam.Role(
             self,
-            "UserExecutionRole",
+            construct_id,
             assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
             managed_policies=[
                 iam.ManagedPolicy.from_aws_managed_policy_name("service-role/AWSLambdaBasicExecutionRole"),
@@ -378,6 +411,7 @@ class UserStack(Stack):
         admin_customers_deactivate_fn: lambda_.Function,
         admin_customers_reactivate_fn: lambda_.Function,
         admin_customers_bulk_status_fn: lambda_.Function,
+        admin_customers_create_fn: lambda_.Function,
         admin_authorizer_fn_arn: str,
         profile_fns: dict[str, lambda_.Function],
     ) -> apigwv2.HttpApi:
@@ -457,6 +491,14 @@ class UserStack(Stack):
             methods=[apigwv2.HttpMethod.GET],
             integration=apigwv2_integrations.HttpLambdaIntegration(
                 "AdminCustomersListIntegration", admin_customers_list_fn
+            ),
+            authorizer=admin_authorizer,
+        )
+        http_api.add_routes(
+            path="/v1/admin/customers",
+            methods=[apigwv2.HttpMethod.POST],
+            integration=apigwv2_integrations.HttpLambdaIntegration(
+                "AdminCustomersCreateIntegration", admin_customers_create_fn
             ),
             authorizer=admin_authorizer,
         )

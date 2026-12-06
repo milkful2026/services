@@ -35,6 +35,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from adapters.retry import call_with_retry
 from domain.exceptions import (
     AddressNotFoundError,
+    CustomerAlreadyExistsError,
     CustomerNotFoundError,
     DefaultAddressDeleteError,
     ExternalServiceUnavailableError,
@@ -46,6 +47,7 @@ from domain.models import (
     CustomerAccount,
     CustomerPage,
     DeliverySlot,
+    InitialStatus,
     ProfileChange,
     ProfileChangeField,
     ProfileChangeType,
@@ -64,11 +66,14 @@ users_table = Table(
     Column("id", String(36), primary_key=True),
     Column("cognito_sub", String(128), nullable=False, unique=True),
     Column("name", String(100), nullable=False),
-    Column("mobile", String(20), nullable=False),
+    # Unique since migrations/0007_unique_user_mobile.sql.
+    Column("mobile", String(20), nullable=False, unique=True),
     Column("email", String(255), nullable=True),
     Column("preferred_slot_id", String(64), nullable=True),
     # Added by migrations/0002_add_account_type.sql — spec MA-107 FR-1.
-    # No write path sets "B2B" yet; register() always inserts "B2C".
+    # App sign-up always inserts "B2C"; the portal's Add Customer
+    # (POST /v1/admin/customers) can also create "B2B" accounts.
+    # migrations/0002's own comment predates that.
     Column("account_type", String(16), nullable=False, default="B2C"),
     CheckConstraint("account_type IN ('B2C', 'B2B')", name="ck_users_account_type"),
     # Added by migrations/0004_customer_status.sql — MA-139 §7. Additive,
@@ -459,6 +464,8 @@ class SqlAlchemyUserRepository:
         consents: list[Consent],
         outbox_event_type: str,
         outbox_payload: dict,
+        account_type: str = "B2C",
+        initial_status: InitialStatus | None = None,
     ) -> RegistrationResult:
         try:
             with self._engine.begin() as conn:
@@ -487,8 +494,11 @@ class SqlAlchemyUserRepository:
                         mobile=mobile,
                         email=email,
                         preferred_slot_id=preferred_slot_id,
+                        account_type=account_type,
                     )
                 )
+                if initial_status is not None:
+                    _insert_initial_status(conn, user_id, initial_status)
 
                 default_address_id = ""
                 for address in addresses:
@@ -548,6 +558,12 @@ class SqlAlchemyUserRepository:
             existing_result = self.get_by_cognito_sub(cognito_sub)
             if existing_result is not None:
                 return existing_result
+            # Not the same login: the mobile number is already another
+            # customer's (users.mobile is unique, migrations/0007).
+            if self.find_customer_id_by_mobile(mobile) is not None:
+                raise CustomerAlreadyExistsError(
+                    "A customer with this mobile number already exists"
+                ) from exc
             raise ExternalServiceUnavailableError("Failed to persist registration") from exc
         except SQLAlchemyError as exc:
             logger.error(
@@ -737,6 +753,20 @@ class SqlAlchemyUserRepository:
 
         last_status_change_at = last_change_row[0] if last_change_row else None
         return _row_to_customer_account(row, last_status_change_at=last_status_change_at)
+
+    def find_customer_id_by_mobile(self, mobile: str) -> str | None:
+        try:
+            with self._engine.connect() as conn:
+                row = conn.execute(
+                    select(users_table.c.id).where(users_table.c.mobile == mobile).limit(1)
+                ).fetchone()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "user_repository.find_customer_id_by_mobile failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to look up customer") from exc
+        return row.id if row else None
 
     def get_status_history(self, customer_id: str) -> list[UserStatusHistoryEntry]:
         try:
@@ -1058,4 +1088,49 @@ def _row_to_address(row) -> Address:
         landmark=row.landmark,
         is_default=bool(row.is_default),
         zone_id=row.zone_id,
+    )
+
+
+def _insert_initial_status(conn, user_id: str, initial: InitialStatus) -> None:
+    """Admin "add customer" with a Suspended / Deactivated starting status:
+    the same users columns, history row and outbox event a later status
+    change writes (see update_customer_status), inside register()'s
+    transaction."""
+    conn.execute(
+        users_table.update()
+        .where(users_table.c.id == user_id)
+        .values(
+            status=initial.status,
+            status_reason=initial.reason,
+            status_effective_from=initial.effective_from,
+            suspended_until=initial.suspended_until,
+        )
+    )
+    conn.execute(
+        user_status_history_table.insert().values(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            previous_status="Active",
+            new_status=initial.status,
+            reason=initial.reason,
+            effective_from=initial.effective_from,
+            actor_admin_id=initial.actor_admin_id,
+            created_at=datetime.now(UTC),
+        )
+    )
+    conn.execute(
+        outbox_events_table.insert().values(
+            id=str(uuid.uuid4()),
+            aggregate_id=user_id,
+            type="user.status.changed",
+            payload={
+                "userId": user_id,
+                "previousStatus": "Active",
+                "newStatus": initial.status,
+                "reason": initial.reason,
+                "effectiveFrom": initial.effective_from.isoformat(),
+                "actorAdminId": initial.actor_admin_id,
+            },
+            published_at=None,
+        )
     )

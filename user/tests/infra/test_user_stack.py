@@ -48,6 +48,7 @@ def test_lambdas_exist_for_each_handler(template):
         "handlers.admin_customers.deactivate_handler.handler",
         "handlers.admin_customers.reactivate_handler.handler",
         "handlers.admin_customers.bulk_status_handler.handler",
+        "handlers.admin_customers.create_handler.handler",
         "handlers.suspension_sweep_handler.handler",
         # Profile editing
         "handlers.my_profile.update_profile_handler.handler",
@@ -67,6 +68,7 @@ def test_aurora_serverless_v2_cluster(template):
 
 _ADMIN_CUSTOMER_ROUTE_KEYS = {
     "GET /v1/admin/customers",
+    "POST /v1/admin/customers",
     "GET /v1/admin/customers/{id}",
     "POST /v1/admin/customers/{id}/suspend",
     "POST /v1/admin/customers/{id}/deactivate",
@@ -77,7 +79,7 @@ _ADMIN_CUSTOMER_ROUTE_KEYS = {
 
 def test_public_routes_have_jwt_authorizer_attached(template):
     routes = template.find_resources("AWS::ApiGatewayV2::Route")
-    assert len(routes) == 15  # 10 + 5 profile-editing routes
+    assert len(routes) == 16  # 10 + 5 profile-editing + admin add customer
     public_routes = {
         k: v
         for k, v in routes.items()
@@ -273,6 +275,46 @@ def test_execution_role_scopes_admin_disable_enable_user_to_pool_arn(template):
                 statement = stmt
     assert statement is not None, "no AdminDisableUser/AdminEnableUser statement found"
     assert "userpool/ap-south-1_PLACEHOLDER" in json.dumps(statement["Resource"])
+
+
+_CREATE_LOGIN_ACTIONS = {
+    "cognito-idp:AdminGetUser",
+    "cognito-idp:AdminCreateUser",
+    "cognito-idp:AdminDeleteUser",
+}
+
+
+def _policies_granting(template, actions: set[str]) -> list[dict]:
+    found = []
+    for props in template.find_resources("AWS::IAM::Policy").values():
+        for stmt in props["Properties"]["PolicyDocument"]["Statement"]:
+            stmt_actions = stmt.get("Action")
+            stmt_actions = set(stmt_actions) if isinstance(stmt_actions, list) else {stmt_actions}
+            if actions & stmt_actions:
+                found.append({"roles": props["Properties"]["Roles"], "statement": stmt})
+    return found
+
+
+def test_only_the_add_customer_function_can_create_logins(template):
+    # Its own role, scoped to the consumer pool; the shared role (public
+    # routes included) gets no login-creation rights.
+    [grant] = _policies_granting(template, _CREATE_LOGIN_ACTIONS)
+    assert set(grant["statement"]["Action"]) == _CREATE_LOGIN_ACTIONS
+    assert "userpool/ap-south-1_PLACEHOLDER" in json.dumps(grant["statement"]["Resource"])
+    [role_ref] = grant["roles"]
+    create_fn = next(
+        props for props in template.find_resources("AWS::Lambda::Function").values()
+        if props["Properties"].get("Handler") == "handlers.admin_customers.create_handler.handler"
+    )
+    assert create_fn["Properties"]["Role"]["Fn::GetAtt"][0] == role_ref["Ref"]
+    assert create_fn["Properties"]["Timeout"] == 30
+    others = [
+        props for props in template.find_resources("AWS::Lambda::Function").values()
+        if str(props["Properties"].get("Handler", "")).startswith("handlers.")
+        and props["Properties"]["Handler"] != "handlers.admin_customers.create_handler.handler"
+    ]
+    assert others
+    assert all(p["Properties"]["Role"]["Fn::GetAtt"][0] != role_ref["Ref"] for p in others)
 
 
 def test_execution_role_scopes_admin_update_user_attributes_to_pool_arn(template):

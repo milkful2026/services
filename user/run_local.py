@@ -111,6 +111,7 @@ def _local_admin_authorizer(event: dict, context) -> dict:
 
 
 import handlers.admin_customers.bulk_status_handler as admin_bulk_status_handler  # noqa: E402
+import handlers.admin_customers.create_handler as admin_customer_create_handler  # noqa: E402
 import handlers.admin_customers.deactivate_handler as admin_customer_deactivate_handler  # noqa: E402
 import handlers.admin_customers.detail_handler as admin_customer_detail_handler  # noqa: E402
 import handlers.admin_customers.list_handler as admin_customer_list_handler  # noqa: E402
@@ -121,6 +122,10 @@ ROUTES.update(
     {
         ("GET", "/v1/admin/customers"): (
             admin_customer_list_handler.handler,
+            _local_admin_authorizer,
+        ),
+        ("POST", "/v1/admin/customers"): (
+            admin_customer_create_handler.handler,
             _local_admin_authorizer,
         ),
         ("GET", "/v1/admin/customers/{id}"): (

@@ -51,6 +51,7 @@ from botocore.exceptions import ClientError
 
 from adapters.retry import call_with_retry
 from domain.exceptions import ExternalServiceUnavailableError
+from domain.models import CognitoLogin
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,86 @@ class CognitoAttributeAdapter:
         except ClientError as exc:
             raise self._wrap("admin_enable_user", exc) from exc
 
+    def find_or_create_user_by_mobile(self, mobile: str) -> CognitoLogin:
+        """Admin "add customer": the consumer-pool login for `mobile`, made
+        the same way identity-auth's OTP sign-up makes it (phone number as
+        the username, already verified, no welcome message), so the customer
+        can later sign in to the app with an OTP. An existing login for the
+        number (someone who started signing up but never finished) is
+        reused, and its phone number marked verified again exactly as
+        identity-auth does when it reuses one (its sign-in only matches
+        verified numbers)."""
+        existing = self._get_user_by_mobile(mobile)
+        if existing is None:
+            try:
+                self._client.admin_create_user(
+                    UserPoolId=self._user_pool_id,
+                    Username=mobile,
+                    UserAttributes=[
+                        {"Name": "phone_number", "Value": mobile},
+                        {"Name": "phone_number_verified", "Value": "true"},
+                    ],
+                    MessageAction="SUPPRESS",
+                )
+            except (
+                self._client.exceptions.UsernameExistsException,
+                self._client.exceptions.AliasExistsException,
+            ):
+                # Another request created it a moment ago: reuse that one.
+                existing = self._get_user_by_mobile(mobile)
+                if existing is None:
+                    raise ExternalServiceUnavailableError(
+                        "Cognito login exists but could not be read"
+                    ) from None
+            except ClientError as exc:
+                raise self._wrap("admin_create_user", exc) from exc
+            else:
+                created = self._get_user_by_mobile(mobile)
+                if created is None:
+                    raise ExternalServiceUnavailableError("Created Cognito login could not be read")
+                return CognitoLogin(
+                    sub=_attr(created.get("UserAttributes", []), "sub"),
+                    created=True,
+                    enabled=bool(created.get("Enabled", True)),
+                )
+
+        attrs = existing.get("UserAttributes", [])
+        verified = any(
+            a.get("Name") == "phone_number_verified" and a.get("Value") == "true" for a in attrs
+        )
+        if not verified:
+            try:
+                self._client.admin_update_user_attributes(
+                    UserPoolId=self._user_pool_id,
+                    Username=mobile,
+                    UserAttributes=[{"Name": "phone_number_verified", "Value": "true"}],
+                )
+            except ClientError as exc:
+                raise self._wrap("admin_update_user_attributes", exc) from exc
+        return CognitoLogin(
+            sub=_attr(attrs, "sub"), created=False, enabled=bool(existing.get("Enabled", True))
+        )
+
+    def delete_user_by_mobile(self, mobile: str) -> None:
+        """Removes a login made by find_or_create_user_by_mobile when the
+        add didn't go through, so the number isn't left with a login and no
+        customer. Best effort: failures are logged, never raised."""
+        try:
+            self._client.admin_delete_user(UserPoolId=self._user_pool_id, Username=mobile)
+        except ClientError as exc:
+            logger.error(
+                "cognito_attribute_adapter: could not remove an unused login",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+
+    def _get_user_by_mobile(self, mobile: str) -> dict | None:
+        try:
+            return self._client.admin_get_user(UserPoolId=self._user_pool_id, Username=mobile)
+        except self._client.exceptions.UserNotFoundException:
+            return None
+        except ClientError as exc:
+            raise self._wrap("admin_get_user", exc) from exc
+
     def _find_user_by_sub(self, cognito_sub: str) -> dict | None:
         if not _SUB_PATTERN.match(cognito_sub):
             logger.error(
@@ -243,3 +324,10 @@ class CognitoAttributeAdapter:
             extra={"correlationId": self._correlation_id, "error": str(exc)},
         )
         return ExternalServiceUnavailableError(f"Cognito {operation} failed")
+
+
+def _attr(attributes: list[dict], name: str) -> str:
+    for attr in attributes:
+        if attr.get("Name") == name:
+            return attr["Value"]
+    raise ExternalServiceUnavailableError(f"Cognito user has no {name} attribute")
