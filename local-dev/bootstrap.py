@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 import boto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 # Defaults target the host-side view (docker-compose's ports: mappings) —
@@ -46,6 +47,12 @@ INVENTORY_HTTP_URL = os.environ.get("LOCAL_DEV_INVENTORY_HTTP_URL", "http://loca
 CATALOG_HTTP_URL = os.environ.get("LOCAL_DEV_CATALOG_HTTP_URL", "http://localhost:8003")
 USER_HTTP_URL = os.environ.get("LOCAL_DEV_USER_HTTP_URL", "http://localhost:8002")
 IDENTITY_AUTH_HTTP_URL = os.environ.get("LOCAL_DEV_IDENTITY_AUTH_HTTP_URL", "http://localhost:8001")
+# Product images: a moto bucket, read directly by the browser/app (like the
+# CloudFront URL in production), so its public URL is host-side.
+CATALOG_IMAGE_BUCKET = "freshoza-catalog-images"
+CATALOG_IMAGE_PUBLIC_BASE_URL = os.environ.get(
+    "LOCAL_DEV_CATALOG_IMAGE_PUBLIC_BASE_URL", f"http://localhost:5000/{CATALOG_IMAGE_BUCKET}"
+)
 # Where user/catalog/inventory's local auth shims look up an admin's roles
 # and pages (identity-auth's GET /v1/admin/me/access).
 ADMIN_ACCESS_URL = f"{IDENTITY_AUTH_HTTP_URL}/v1/admin/me/access"
@@ -423,6 +430,36 @@ def bootstrap_stock_changed_queue() -> str:
     return queue_url
 
 
+def bootstrap_catalog_images_bucket() -> None:
+    """Product images uploaded from the admin portal. Anyone may read them
+    (a bucket policy allowing s3:GetObject), standing in for production's
+    CloudFront distribution; only the catalog service writes. Idempotent."""
+    # Path-style: the moto:5000 endpoint can't serve <bucket>.moto hostnames.
+    s3 = boto3.client("s3", config=BotoConfig(s3={"addressing_style": "path"}), **_creds)
+    existing = {b["Name"] for b in s3.list_buckets().get("Buckets", [])}
+    if CATALOG_IMAGE_BUCKET not in existing:
+        s3.create_bucket(Bucket=CATALOG_IMAGE_BUCKET)
+        print(f"[s3] created bucket {CATALOG_IMAGE_BUCKET}")
+    else:
+        print(f"[s3] bucket {CATALOG_IMAGE_BUCKET} already exists, skipping")
+    s3.put_bucket_policy(
+        Bucket=CATALOG_IMAGE_BUCKET,
+        Policy=json.dumps(
+            {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": "*",
+                        "Action": "s3:GetObject",
+                        "Resource": f"arn:aws:s3:::{CATALOG_IMAGE_BUCKET}/*",
+                    }
+                ],
+            }
+        ),
+    )
+
+
 def bootstrap_order_cancelled_queue() -> str:
     """MA-118 FR-5 — Inventory's own consumer queue for `OrderCancelled`.
     No real producer exists yet (Order Service, MA-97, not built) — same
@@ -625,6 +662,7 @@ def main() -> None:
     wallet_events_queue_url = bootstrap_wallet_events_queue()
     order_events_queue_url = bootstrap_order_events_queue()
     subscription_events_queue_url = bootstrap_subscription_events_queue()
+    bootstrap_catalog_images_bucket()
 
     # AWS_ENDPOINT_URL (unprefixed): the standard env var name botocore
     # itself reads natively — written once per service's .env.local so
@@ -724,6 +762,9 @@ def main() -> None:
             # a real browser session 401s on every admin route.
             "CATALOG_LOCAL_ADMIN_AUTH": "true",
             "CATALOG_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
+            # Product image uploads (bucket created by bootstrap_catalog_images_bucket).
+            "CATALOG_IMAGE_BUCKET": CATALOG_IMAGE_BUCKET,
+            "CATALOG_IMAGE_PUBLIC_BASE_URL": CATALOG_IMAGE_PUBLIC_BASE_URL,
             # MA-156 (MA-42) — CatalogUpdated publish. The EventBridge
             # rule/queue/DLQ this feeds are already wired above
             # (bootstrap_catalog_updated_queue()) — only these two env

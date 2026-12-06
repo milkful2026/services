@@ -8,6 +8,8 @@ from functools import lru_cache
 from sqlalchemy import create_engine
 
 from adapters.catalog_event_publisher import EventBridgeCatalogEventPublisher
+from adapters.image_processor import PillowImageProcessor
+from adapters.image_storage import S3ImageStorage
 from adapters.product_repository import SqlAlchemyProductRepository
 from config.env import get_settings
 from domain.catalog_service import CatalogService
@@ -21,4 +23,12 @@ def get_catalog_service() -> CatalogService:
     publisher = EventBridgeCatalogEventPublisher(
         settings.event_bus_name, settings.event_source, settings.aws_region
     )
-    return CatalogService(repository, publisher)
+    image_storage = S3ImageStorage(settings.image_bucket, settings.aws_region) if settings.image_bucket else None
+    return CatalogService(
+        repository,
+        publisher,
+        image_storage=image_storage,
+        image_public_base_url=settings.image_public_base_url,
+        image_max_bytes=settings.image_max_bytes,
+        image_processor=PillowImageProcessor(),
+    )

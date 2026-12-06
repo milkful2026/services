@@ -76,6 +76,24 @@ class ProductRepositoryPort(Protocol):
         ...
 
 
+class ImageProcessorPort(Protocol):
+    def prepare_product_image(self, data: bytes):
+        """Returns a ProcessedImage (resized for the app, as WebP).
+        Raises ValidationError if it isn't a readable JPEG, PNG or WebP."""
+        ...
+
+
+class ImageStoragePort(Protocol):
+    def put(self, key: str, data: bytes, content_type: str) -> None:
+        """Stores the bytes under `key`. Raises ServiceUnavailableError on
+        failure."""
+        ...
+
+    def delete_quietly(self, key: str) -> None:
+        """Best-effort delete of an image no longer used; never raises."""
+        ...
+
+
 class CatalogEventPublisherPort(Protocol):
     def publish_catalog_updated(self, product_id: str) -> None:
         """FR-1 — published after the create transaction commits. A

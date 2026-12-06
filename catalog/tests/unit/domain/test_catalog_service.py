@@ -317,3 +317,198 @@ def test_update_category_delegates_to_repository():
     category = service.update_category("milk", name="Renamed")
 
     assert category.name == "Renamed"
+
+
+# --- Product image upload ---------------------------------------------------
+
+from domain.catalog_service import detect_image_type  # noqa: E402
+from domain.exceptions import ServiceUnavailableError  # noqa: E402
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+_WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
+
+
+class FakeImageProcessor:
+    """Stands in for Pillow: records what it was given, returns WebP."""
+
+    def __init__(self):
+        self.received: list[bytes] = []
+
+    def prepare_product_image(self, data):
+        from adapters.image_processor import ProcessedImage
+
+        self.received.append(data)
+        return ProcessedImage(data=b"resized-webp", content_type="image/webp", extension="webp", width=800, height=600)
+
+
+class FakeImageStorage:
+    def __init__(self):
+        self.stored: list[tuple[str, int, str]] = []
+
+    def put(self, key, data, content_type):
+        self.stored.append((key, len(data), content_type))
+
+    def delete_quietly(self, key):
+        pass
+
+
+def _image_service(product=_COW_MILK, max_bytes=1024):
+    repo = FakeProductRepository(product=product)
+    storage = FakeImageStorage()
+    processor = FakeImageProcessor()
+    service = CatalogService(
+        repo,
+        image_storage=storage,
+        image_public_base_url="https://img.example.com/",
+        image_max_bytes=max_bytes,
+        image_processor=processor,
+    )
+    service.processor = processor  # for assertions
+    return service, repo, storage
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [(_PNG, ("image/png", "png")), (_JPEG, ("image/jpeg", "jpg")), (_WEBP, ("image/webp", "webp")), (b"GIF89a....", None)],
+)
+def test_detect_image_type_reads_the_bytes(data, expected):
+    assert detect_image_type(data) == expected
+
+
+def test_upload_stores_the_resized_image_and_points_the_product_at_it():
+    service, repo, storage = _image_service()
+
+    service.upload_product_image("cow-milk", "admin-1", _PNG)
+
+    assert service.processor.received == [_PNG]  # the original goes to the resizer
+    key, size, content_type = storage.stored[0]  # the resized WebP is what's stored
+    assert key.startswith("products/cow-milk/") and key.endswith(".webp")
+    assert (size, content_type) == (len(b"resized-webp"), "image/webp")
+    # Saved through the audited update path, with the public URL.
+    product_id, admin_id, reason, changes = repo.update_product_calls[0]
+    assert (product_id, admin_id, reason) == ("cow-milk", "admin-1", "Image uploaded")
+    assert changes == {"image_url": f"https://img.example.com/{key}"}
+
+
+def test_each_upload_gets_a_new_key():
+    service, _, storage = _image_service()
+
+    service.upload_product_image("cow-milk", "admin-1", _JPEG)
+    service.upload_product_image("cow-milk", "admin-1", _JPEG)
+
+    assert storage.stored[0][0] != storage.stored[1][0]
+
+
+@pytest.mark.parametrize("data", [b"", b"just some text, not an image", b"GIF89a" + b"\x00" * 20])
+def test_non_images_are_refused_and_nothing_is_stored(data):
+    service, repo, storage = _image_service()
+
+    with pytest.raises(ValidationError):
+        service.upload_product_image("cow-milk", "admin-1", data)
+
+    assert storage.stored == [] and repo.update_product_calls == []
+
+
+def test_oversized_images_are_refused():
+    service, _, storage = _image_service(max_bytes=16)
+
+    with pytest.raises(ValidationError, match="MB or smaller"):
+        service.upload_product_image("cow-milk", "admin-1", _PNG)
+
+    assert storage.stored == []
+
+
+def test_unknown_product_stores_nothing():
+    service, _, storage = _image_service(product=None)
+
+    with pytest.raises(ProductNotFoundError):
+        service.upload_product_image("nope", "admin-1", _PNG)
+
+    assert storage.stored == []
+
+
+def test_uploads_unavailable_when_storage_is_not_configured():
+    service = CatalogService(FakeProductRepository(product=_COW_MILK))
+
+    with pytest.raises(ServiceUnavailableError):
+        service.upload_product_image("cow-milk", "admin-1", _PNG)
+
+
+class _DeletingStorage(FakeImageStorage):
+    def __init__(self):
+        super().__init__()
+        self.deleted: list[str] = []
+
+    def delete_quietly(self, key):
+        self.deleted.append(key)
+
+
+def test_failed_save_removes_the_new_image():
+    repo = FakeProductRepository(product=_COW_MILK)
+    storage = _DeletingStorage()
+    service = CatalogService(
+        repo, image_storage=storage, image_public_base_url="https://img.example.com",
+        image_processor=FakeImageProcessor(),
+    )
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    repo.update_product = _boom
+    with pytest.raises(RuntimeError):
+        service.upload_product_image("cow-milk", "admin-1", _PNG)
+
+    assert storage.deleted == [storage.stored[0][0]]
+
+
+def test_replacing_our_own_image_deletes_the_old_file_but_not_outside_urls():
+    from dataclasses import replace
+
+    storage = _DeletingStorage()
+    ours = replace(_COW_MILK, image_url="https://img.example.com/products/cow-milk/old.webp")
+    service = CatalogService(
+        FakeProductRepository(product=ours), image_storage=storage,
+        image_public_base_url="https://img.example.com", image_processor=FakeImageProcessor(),
+    )
+    service.upload_product_image("cow-milk", "admin-1", _PNG)
+    assert storage.deleted == ["products/cow-milk/old.webp"]
+
+    outside = replace(_COW_MILK, image_url="https://elsewhere.example.com/cow.jpg")
+    storage2 = _DeletingStorage()
+    service2 = CatalogService(
+        FakeProductRepository(product=outside), image_storage=storage2,
+        image_public_base_url="https://img.example.com", image_processor=FakeImageProcessor(),
+    )
+    service2.upload_product_image("cow-milk", "admin-1", _PNG)
+    assert storage2.deleted == []
+
+
+def test_clearing_the_image_through_an_edit_deletes_our_file():
+    from dataclasses import replace
+
+    storage = _DeletingStorage()
+    ours = replace(_COW_MILK, image_url="https://img.example.com/products/cow-milk/old.webp")
+    service = CatalogService(
+        FakeProductRepository(product=ours), image_storage=storage,
+        image_public_base_url="https://img.example.com", image_processor=FakeImageProcessor(),
+    )
+
+    service.update_product("cow-milk", "admin-1", "no image", image_url=None)
+
+    assert storage.deleted == ["products/cow-milk/old.webp"]
+
+
+def test_editing_other_fields_never_deletes_the_image():
+    from dataclasses import replace
+
+    storage = _DeletingStorage()
+    ours = replace(_COW_MILK, image_url="https://img.example.com/products/cow-milk/old.webp")
+    service = CatalogService(
+        FakeProductRepository(product=ours), image_storage=storage,
+        image_public_base_url="https://img.example.com", image_processor=FakeImageProcessor(),
+    )
+
+    service.update_product("cow-milk", "admin-1", "rename", name="Cow Milk 1L")
+
+    assert storage.deleted == []
