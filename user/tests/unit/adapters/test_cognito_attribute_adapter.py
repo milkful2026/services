@@ -281,3 +281,77 @@ def test_disable_user_wraps_admin_disable_user_client_error(
 
     with pytest.raises(ExternalServiceUnavailableError):
         adapter.disable_user(cognito_sub)
+
+
+def test_find_or_create_user_by_mobile_creates_a_verified_phone_login(
+    pool_with_default_pincode_attribute,
+):
+    client = pool_with_default_pincode_attribute["client"]
+    pool_id = pool_with_default_pincode_attribute["pool_id"]
+    adapter = CognitoAttributeAdapter(user_pool_id=pool_id, region_name="ap-south-1")
+
+    login = adapter.find_or_create_user_by_mobile("+919812345678")
+
+    attrs = {
+        a["Name"]: a["Value"]
+        for a in client.admin_get_user(UserPoolId=pool_id, Username="+919812345678")[
+            "UserAttributes"
+        ]
+    }
+    assert (login.sub, login.created, login.enabled) == (attrs["sub"], True, True)
+    assert attrs["phone_number"] == "+919812345678"
+    assert attrs["phone_number_verified"] == "true"
+
+
+def test_find_or_create_user_by_mobile_reuses_an_existing_login_and_reverifies_it(
+    pool_with_default_pincode_attribute,
+):
+    client = pool_with_default_pincode_attribute["client"]
+    pool_id = pool_with_default_pincode_attribute["pool_id"]
+    client.admin_create_user(
+        UserPoolId=pool_id,
+        Username="+919812345678",
+        UserAttributes=[
+            {"Name": "phone_number", "Value": "+919812345678"},
+            {"Name": "phone_number_verified", "Value": "false"},
+        ],
+        MessageAction="SUPPRESS",
+    )
+    client.admin_disable_user(UserPoolId=pool_id, Username="+919812345678")
+    adapter = CognitoAttributeAdapter(user_pool_id=pool_id, region_name="ap-south-1")
+
+    login = adapter.find_or_create_user_by_mobile("+919812345678")
+
+    assert (login.created, login.enabled) == (False, False)
+    user = client.admin_get_user(UserPoolId=pool_id, Username="+919812345678")
+    attrs = {a["Name"]: a["Value"] for a in user["UserAttributes"]}
+    assert attrs["phone_number_verified"] == "true"  # identity-auth's OTP sign-in needs this
+    assert len(client.list_users(UserPoolId=pool_id)["Users"]) == 1
+
+
+def test_find_or_create_user_by_mobile_reuses_a_login_created_concurrently(
+    pool_with_default_pincode_attribute,
+):
+    pool_id = pool_with_default_pincode_attribute["pool_id"]
+    adapter = CognitoAttributeAdapter(user_pool_id=pool_id, region_name="ap-south-1")
+    first = adapter.find_or_create_user_by_mobile("+919812345678")
+    # The other request's lookup ran before this login existed.
+    real_get = adapter._get_user_by_mobile
+    lookups = iter([None])
+    adapter._get_user_by_mobile = lambda mobile: next(lookups, None) or real_get(mobile)
+
+    second = adapter.find_or_create_user_by_mobile("+919812345678")
+
+    assert (second.sub, second.created) == (first.sub, False)
+
+
+def test_delete_user_by_mobile_removes_the_login(pool_with_default_pincode_attribute):
+    client = pool_with_default_pincode_attribute["client"]
+    pool_id = pool_with_default_pincode_attribute["pool_id"]
+    adapter = CognitoAttributeAdapter(user_pool_id=pool_id, region_name="ap-south-1")
+    adapter.find_or_create_user_by_mobile("+919812345678")
+
+    adapter.delete_user_by_mobile("+919812345678")
+    adapter.delete_user_by_mobile("+919812345678")  # already gone: logged, not raised
+
+    assert client.list_users(UserPoolId=pool_id)["Users"] == []

@@ -92,3 +92,11 @@ class CognitoSyncFailedError(UserServiceError):
 
     error_code = "COGNITO_SYNC_FAILED"
     http_status = 502
+
+
+class CustomerAlreadyExistsError(UserServiceError):
+    """Admin "add customer" for a mobile number that already belongs to a
+    customer."""
+
+    error_code = "CUSTOMER_ALREADY_EXISTS"
+    http_status = 409

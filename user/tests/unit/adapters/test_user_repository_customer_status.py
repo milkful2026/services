@@ -290,3 +290,49 @@ def test_get_addresses_returns_every_address_default_first(repository):
 
 def test_get_addresses_for_unknown_customer_is_empty(repository):
     assert repository.get_addresses("does-not-exist") == []
+
+
+def test_register_refuses_a_mobile_already_used_by_another_login(repository):
+    from domain.exceptions import CustomerAlreadyExistsError
+
+    _register(repository, cognito_sub="sub-1", mobile="+919876543210")
+
+    with pytest.raises(CustomerAlreadyExistsError):
+        _register(repository, cognito_sub="sub-2", mobile="+919876543210")
+
+    assert repository.list_customers(None, None, 1, 10).total == 1
+
+
+def test_register_with_initial_status_writes_it_in_the_same_transaction(
+    repository, sqlite_engine
+):
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from adapters.user_repository import outbox_events_table
+    from domain.models import InitialStatus
+
+    result = repository.register(
+        cognito_sub="sub-9", mobile="+919000000001", name="Asha", email=None,
+        addresses=[_address()], preferred_slot_id=None, consents=[],
+        outbox_event_type="UserRegistered", outbox_payload={"userId": "sub-9"},
+        account_type="B2B",
+        initial_status=InitialStatus(
+            status="Suspended", reason="Dues", effective_from=date(2026, 12, 6),
+            suspended_until=date(2026, 12, 20), actor_admin_id="admin-1",
+        ),
+    )
+
+    account = repository.get_customer_by_id(result.user_id)
+    assert (account.status, account.status_reason, account.suspended_until) == (
+        "Suspended", "Dues", date(2026, 12, 20)
+    )
+    assert account.account_type == "B2B"
+    [entry] = repository.get_status_history(result.user_id)
+    assert (entry.previous_status, entry.new_status, entry.actor_admin_id) == (
+        "Active", "Suspended", "admin-1"
+    )
+    with sqlite_engine.connect() as conn:
+        events = {r.type: r.payload for r in conn.execute(select(outbox_events_table))}
+    assert events["user.status.changed"]["newStatus"] == "Suspended"

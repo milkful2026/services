@@ -4,7 +4,7 @@
 from datetime import date
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from domain.models import (
     Address,
@@ -27,6 +27,40 @@ class DeactivateRequest(BaseModel):
 
 class ReactivateRequest(BaseModel):
     reason: str | None = None
+
+
+class NewCustomerAddress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lines: list[str]
+    landmark: str | None = None
+    city: str
+    state: str
+    pincode: str
+    lat: float
+    lng: float
+
+    def to_domain(self) -> Address:
+        return Address(
+            lines=self.lines, landmark=self.landmark, city=self.city, state=self.state,
+            pincode=self.pincode, lat=self.lat, lng=self.lng, is_default=True,
+        )
+
+
+class CreateCustomerRequest(BaseModel):
+    """POST /v1/admin/customers. `reason` is required for Suspended and
+    Deactivated, `until` for Suspended (checked by the service)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    name: str
+    mobile: str
+    email: str | None = None
+    address: NewCustomerAddress
+    account_type: str = Field(default="B2C", alias="accountType")
+    status: str = "Active"
+    reason: str | None = None
+    until: date | None = None
 
 
 class BulkStatusRequest(BaseModel):

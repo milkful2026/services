@@ -60,6 +60,30 @@ class RegistrationResult:
 
 
 @dataclass
+class CognitoLogin:
+    """A customer's consumer-pool login, as found or created for admin
+    "add customer"."""
+
+    sub: str
+    created: bool  # made by this call (so it can be removed if the add fails)
+    enabled: bool
+
+
+@dataclass
+class InitialStatus:
+    """A non-Active starting status for an admin-added customer, written in
+    the same transaction as the account itself (users columns, a
+    user_status_history row and a user.status.changed outbox event), so
+    the account is never briefly Active."""
+
+    status: str  # "Suspended" | "Deactivated"
+    reason: str
+    effective_from: date
+    suspended_until: date | None
+    actor_admin_id: str
+
+
+@dataclass
 class DeliverySlot:
     id: str
     label: str
@@ -71,7 +95,7 @@ class UserProfile:
     user_id: str
     name: str
     mobile: str
-    account_type: str  # "B2C" | "B2B" — always "B2C" until a B2B onboarding path exists
+    account_type: str  # "B2C" | "B2B" — B2B only via the portal's Add Customer
     default_address_id: str
     default_address_state: str | None = None  # None when no default address is set
     # None when no default address, or it predates zone_id

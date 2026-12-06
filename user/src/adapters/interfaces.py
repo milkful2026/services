@@ -6,10 +6,12 @@ from typing import Protocol
 
 from domain.models import (
     Address,
+    CognitoLogin,
     Consent,
     CustomerAccount,
     CustomerPage,
     DeliverySlot,
+    InitialStatus,
     ProfileChange,
     RegistrationResult,
     ServiceabilityResult,
@@ -43,6 +45,8 @@ class UserRepositoryPort(Protocol):
         consents: list[Consent],
         outbox_event_type: str,
         outbox_payload: dict,
+        account_type: str = "B2C",
+        initial_status: InitialStatus | None = None,
     ) -> RegistrationResult:
         """Single DB transaction: insert `users`, insert addresses, insert
         consents, insert one outbox_events row. Idempotent on cognito_sub
@@ -88,6 +92,11 @@ class UserRepositoryPort(Protocol):
         caller (customer_status_service) populates it via
         get_status_history separately so list-style reads never pay for
         the join."""
+        ...
+
+    def find_customer_id_by_mobile(self, mobile: str) -> str | None:
+        """The id of the customer already registered with this mobile
+        number, any status, or None."""
         ...
 
     def get_status_history(self, customer_id: str) -> list[UserStatusHistoryEntry]:
@@ -204,6 +213,15 @@ class CognitoAttributePort(Protocol):
     def enable_user(self, cognito_sub: str) -> None:
         """MA-139 §4 FR-5/FR-7 — `AdminEnableUser` against the consumer
         pool."""
+        ...
+
+    def find_or_create_user_by_mobile(self, mobile: str) -> CognitoLogin:
+        """Admin "add customer": the consumer-pool login for this mobile
+        number (created if missing, reused if it exists)."""
+        ...
+
+    def delete_user_by_mobile(self, mobile: str) -> None:
+        """Best-effort removal of a login the add created but didn't use."""
         ...
 
 
