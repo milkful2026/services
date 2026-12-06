@@ -242,6 +242,12 @@ class IdentityAuthStack(Stack):
             handler="handlers.admin_me_access_handler.handler",
             **common_lambda_kwargs,
         )
+        admin_directory_fn = lambda_.Function(
+            self,
+            "AdminDirectoryFunction",
+            handler="handlers.admin_directory_handler.handler",
+            **common_lambda_kwargs,
+        )
         admin_list_roles_fn = lambda_.Function(
             self, "AdminListRolesFunction", handler="handlers.admin_roles.list_handler.handler", **common_lambda_kwargs
         )
@@ -279,6 +285,7 @@ class IdentityAuthStack(Stack):
             admin_deactivate_user_fn,
             admin_reactivate_user_fn,
             admin_me_access_fn,
+            admin_directory_fn,
             admin_list_roles_fn,
             admin_create_role_fn,
             admin_update_role_fn,
@@ -311,6 +318,7 @@ class IdentityAuthStack(Stack):
             admin_authorizer_fn,
             role_access_fns={
                 "me_access": admin_me_access_fn,
+                "directory": admin_directory_fn,
                 "list_roles": admin_list_roles_fn,
                 "create_role": admin_create_role_fn,
                 "update_role": admin_update_role_fn,
@@ -448,6 +456,7 @@ class IdentityAuthStack(Stack):
             ),
             # Role-based page access
             ("/v1/admin/me/access", apigwv2.HttpMethod.GET, role_access_fns["me_access"], admin_authorizer),
+            ("/v1/admin/directory", apigwv2.HttpMethod.GET, role_access_fns["directory"], admin_authorizer),
             ("/v1/admin/roles", apigwv2.HttpMethod.GET, role_access_fns["list_roles"], admin_authorizer),
             ("/v1/admin/roles", apigwv2.HttpMethod.POST, role_access_fns["create_role"], admin_authorizer),
             ("/v1/admin/roles/{id}", apigwv2.HttpMethod.PATCH, role_access_fns["update_role"], admin_authorizer),

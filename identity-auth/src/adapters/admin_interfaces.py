@@ -109,6 +109,10 @@ class AdminUserRepositoryPort(Protocol):
 
     def set_last_login_now(self, admin_id: str) -> None: ...
 
+    def get_names_by_ids(self, admin_ids: list[str]) -> dict[str, str]:
+        """id -> name for the ids that exist; unknown ids are left out."""
+        ...
+
     def count_active_super_admins(self) -> int: ...
 
 

@@ -516,6 +516,36 @@ class SqlAlchemyAdminUserRepository:
             )
             raise ExternalServiceUnavailableError("Failed to update last login") from exc
 
+    def get_names_by_ids(self, admin_ids: list[str]) -> dict[str, str]:
+        """id -> display name for the ids that exist (unknown ids are left
+        out). Names only: callers show "who did this" without seeing emails,
+        roles or statuses."""
+        if not admin_ids:
+            return {}
+
+        def _attempt():
+            with self._engine.connect() as conn:
+                return conn.execute(
+                    select(admin_user_table.c.id, admin_user_table.c.name).where(
+                        admin_user_table.c.id.in_(admin_ids)
+                    )
+                ).fetchall()
+
+        try:
+            rows = call_with_retry(
+                _attempt,
+                max_retries=_MAX_RETRIES,
+                backoff_base_seconds=_BACKOFF_BASE_SECONDS,
+                retryable_exceptions=(SQLAlchemyError,),
+            )
+        except SQLAlchemyError as exc:
+            logger.error(
+                "admin_user_repository.get_names_by_ids failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to look up admin names") from exc
+        return {row.id: row.name for row in rows}
+
     def count_active_super_admins(self) -> int:
         def _attempt():
             with self._engine.connect() as conn:
