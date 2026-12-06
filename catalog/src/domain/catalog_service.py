@@ -8,8 +8,18 @@ translating "not found"/invalid input into the right domain exception.
 import uuid
 from datetime import datetime
 
-from adapters.interfaces import CatalogEventPublisherPort, ProductRepositoryPort
-from domain.exceptions import CategoryNotFoundError, ProductNotFoundError, ValidationError
+from adapters.interfaces import (
+    CatalogEventPublisherPort,
+    ImageProcessorPort,
+    ImageStoragePort,
+    ProductRepositoryPort,
+)
+from domain.exceptions import (
+    CategoryNotFoundError,
+    ProductNotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from domain.models import Category, Page, Product, SearchFilters, SortOrder
 
 # Columns that are NOT NULL in products_table (migrations/0001 + 0003) —
@@ -36,15 +46,79 @@ _NOT_NULLABLE_PRODUCT_FIELDS = {
 # columns this API can edit are NOT NULL.
 _NOT_NULLABLE_CATEGORY_FIELDS = {"name": "name", "icon_name": "iconName", "sort_order": "sortOrder"}
 
+# Accepted product image types, identified by their leading bytes (not the
+# client's Content-Type, which can say anything): type -> file extension.
+_IMAGE_SIGNATURES: tuple[tuple[str, str, bytes], ...] = (
+    ("image/jpeg", "jpg", b"\xff\xd8\xff"),
+    ("image/png", "png", b"\x89PNG\r\n\x1a\n"),
+)
+
+
+def detect_image_type(data: bytes) -> tuple[str, str] | None:
+    """(content type, extension) for a JPEG, PNG or WebP, else None."""
+    for content_type, ext, signature in _IMAGE_SIGNATURES:
+        if data.startswith(signature):
+            return content_type, ext
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None
+
 
 class CatalogService:
     def __init__(
         self,
         repository: ProductRepositoryPort,
         event_publisher: CatalogEventPublisherPort | None = None,
+        image_storage: ImageStoragePort | None = None,
+        image_public_base_url: str = "",
+        image_max_bytes: int = 5 * 1024 * 1024,
+        image_processor: ImageProcessorPort | None = None,
     ) -> None:
         self._repository = repository
         self._event_publisher = event_publisher
+        self._image_storage = image_storage
+        self._image_public_base_url = image_public_base_url.rstrip("/")
+        self._image_max_bytes = image_max_bytes
+        self._image_processor = image_processor
+
+    def upload_product_image(self, product_id: str, admin_id: str, data: bytes) -> Product:
+        """Stores a new image for the product and points its image URL at
+        it, through update_product so the change is in the audit trail like
+        any other edit. Only JPEG, PNG and WebP, checked from the bytes
+        themselves, up to the size limit. The image is resized for the app
+        (see adapters/image_processor.py) before it's stored. The product
+        must exist first, so nothing is stored for an unknown product."""
+        if self._image_storage is None or self._image_processor is None or not self._image_public_base_url:
+            raise ServiceUnavailableError("Image uploads aren't set up on this server")
+        if not data:
+            raise ValidationError("Choose an image to upload")
+        if len(data) > self._image_max_bytes:
+            limit_mb = self._image_max_bytes / (1024 * 1024)
+            raise ValidationError(f"Image must be {limit_mb:g} MB or smaller")
+        detected = detect_image_type(data)
+        if detected is None:
+            raise ValidationError("Upload a JPG, PNG or WebP image")
+        self.get_product(product_id)  # 404 before anything is processed or stored
+        processed = self._image_processor.prepare_product_image(data)
+        key = f"products/{product_id}/{uuid.uuid4().hex}.{processed.extension}"
+        self._image_storage.put(key, processed.data, processed.content_type)
+        try:
+            # update_product also removes the image this one replaces.
+            return self.update_product(
+                product_id, admin_id, "Image uploaded", image_url=f"{self._image_public_base_url}/{key}"
+            )
+        except Exception:
+            # The product wasn't pointed at the new image, so it's unused.
+            self._image_storage.delete_quietly(key)
+            raise
+
+    def _own_image_key(self, image_url: str | None) -> str | None:
+        """The storage key of an image URL this service stored, or None for
+        an outside URL (never deleted: it isn't ours)."""
+        prefix = f"{self._image_public_base_url}/"
+        if image_url and image_url.startswith(prefix):
+            return image_url[len(prefix):]
+        return None
 
     def get_categories(self) -> list[Category]:
         return self._repository.get_categories()
@@ -118,7 +192,18 @@ class CatalogService:
         if "unit" in changes:
             self._validate_non_empty("unit", changes["unit"])
 
-        return self._repository.update_product(product_id, admin_id, reason, **changes)
+        previous_url = None
+        if "image_url" in changes and self._image_storage is not None:
+            current = self._repository.get_product(product_id)
+            previous_url = current.image_url if current is not None else None
+        updated = self._repository.update_product(product_id, admin_id, reason, **changes)
+        # A stored image the product no longer points at is unused: remove it
+        # (upload replacing it, an edit clearing or changing the URL).
+        if "image_url" in changes and self._image_storage is not None:
+            old_key = self._own_image_key(previous_url)
+            if old_key is not None and old_key != self._own_image_key(changes["image_url"]):
+                self._image_storage.delete_quietly(old_key)
+        return updated
 
     def create_category(self, name: str, icon_name: str, sort_order: int = 0) -> Category:
         return self._repository.create_category(

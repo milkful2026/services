@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     event_bus_name: str = "default"
     event_source: str = "catalog"
 
+    # Product image uploads (PUT /admin/products/{id}/image). Empty bucket
+    # = uploads unavailable (503). The public base URL is what the portal
+    # and the app load images from: CloudFront in production, the bucket's
+    # own URL in local dev; the stored image URL is "<base>/<key>".
+    image_bucket: str = ""
+    image_public_base_url: str = ""
+    image_max_bytes: int = 5 * 1024 * 1024
+
     # Note: local-dev CORS support (CATALOG_CORS_ALLOW_ALL) is read
     # directly from os.environ in handlers/app.py, not through this
     # class — matches inventory/src/handlers/app.py's own documented

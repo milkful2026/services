@@ -42,6 +42,7 @@ class FakeService:
         self.create_product_calls: list[tuple] = []
         self.update_product_result = None
         self.update_product_raises = None
+        self.upload_calls: list[tuple] = []
         self.update_product_calls: list[tuple] = []
         self.create_category_result = None
         self.update_category_result = None
@@ -55,6 +56,10 @@ class FakeService:
         if self.create_product_raises:
             raise self.create_product_raises
         return self.create_product_result
+
+    def upload_product_image(self, product_id, admin_id, data):
+        self.upload_calls.append((product_id, admin_id, data))
+        return self.update_product_result
 
     def update_product(self, product_id, admin_id, reason, **changes):
         self.update_product_calls.append((product_id, admin_id, reason, changes))
@@ -324,3 +329,55 @@ def test_get_audit_log_unknown_product_returns_404(client, fake_service):
 
     assert response.status_code == 404
     assert response.json()["data"]["errorCode"] == "PRODUCT_NOT_FOUND"
+
+
+# --- Product image upload -------------------------------------------------------
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def test_image_upload_passes_the_raw_bytes_and_returns_the_product(client, fake_service):
+    fake_service.update_product_result = _product(image_url="https://img.example.com/products/p1/a.png")
+
+    response = client.put(
+        "/admin/products/p1/image", content=_PNG_BYTES, headers={**OPS_HEADERS, "Content-Type": "image/png"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["imageUrl"] == "https://img.example.com/products/p1/a.png"
+    # The actor is the authorizer's admin id, never anything in the request body.
+    assert fake_service.upload_calls == [("p1", "admin-1", _PNG_BYTES)]
+
+
+def test_image_upload_requires_the_catalog_page(client, fake_service):
+    response = client.put("/admin/products/p1/image", content=b"x", headers=NON_OPS_HEADERS)
+
+    assert response.status_code == 403
+    assert fake_service.upload_calls == []
+
+
+def test_oversized_upload_is_refused_before_reading_it(client, fake_service, monkeypatch):
+    monkeypatch.setenv("CATALOG_IMAGE_MAX_BYTES", "10")
+
+    response = client.put(
+        "/admin/products/p1/image", content=b"\x00" * 64, headers={**OPS_HEADERS, "Content-Type": "image/png"}
+    )
+
+    assert response.status_code == 400
+    assert "MB or smaller" in response.json()["data"]["message"]
+    assert fake_service.upload_calls == []
+
+
+def test_chunked_upload_without_content_length_is_cut_off_at_the_limit(client, fake_service, monkeypatch):
+    monkeypatch.setenv("CATALOG_IMAGE_MAX_BYTES", "10")
+
+    def _chunks():
+        for _ in range(8):
+            yield b"0123456789"  # 80 bytes in total, no Content-Length
+
+    response = client.put(
+        "/admin/products/p1/image", content=_chunks(), headers={**OPS_HEADERS, "Content-Type": "image/png"}
+    )
+
+    assert response.status_code == 400
+    assert fake_service.upload_calls == []

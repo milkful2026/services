@@ -260,3 +260,11 @@ def test_deactivating_the_last_active_super_admin_is_refused_and_rolled_back(rep
         repository.set_status(only.id, AdminStatus.DEACTIVATED.value)
 
     assert repository.get_by_id(only.id).status == AdminStatus.ACTIVE
+
+
+def test_get_names_by_ids_returns_only_known_ids(repository):
+    a = repository.create(_admin(email="a@freshoza.in", cognito_sub="na", name="Asha Rao"))
+    b = repository.create(_admin(email="b@freshoza.in", cognito_sub="nb", name="Bala K"))
+
+    assert repository.get_names_by_ids([a.id, b.id, "missing"]) == {a.id: "Asha Rao", b.id: "Bala K"}
+    assert repository.get_names_by_ids([]) == {}

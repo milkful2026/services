@@ -56,6 +56,8 @@ from aws_cdk import Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigwv2
 from aws_cdk import aws_apigatewayv2_authorizers as apigwv2_authorizers
 from aws_cdk import aws_apigatewayv2_integrations as apigwv2_integrations
+from aws_cdk import aws_cloudfront as cloudfront
+from aws_cdk import aws_cloudfront_origins as cloudfront_origins
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr as ecr
 from aws_cdk import aws_ecs as ecs
@@ -66,6 +68,7 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_rds as rds
+from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
@@ -198,6 +201,28 @@ class CatalogStack(Stack):
             "CATALOG_DB_PASSWORD": ecs.Secret.from_secrets_manager(secret, field="password"),
         }
 
+        # Product images: a private bucket only the catalog service writes
+        # to (PUT /admin/products/{id}/image), read by everyone through
+        # CloudFront (origin access control; no public bucket access).
+        # Uploaded keys never change, so they cache well at the edge.
+        image_bucket = s3.Bucket(
+            self,
+            "ProductImagesBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        image_distribution = cloudfront.Distribution(
+            self,
+            "ProductImagesDistribution",
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=cloudfront_origins.S3BucketOrigin.with_origin_access_control(image_bucket),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
+            ),
+        )
+
         container = task_definition.add_container(
             "catalog",
             image=ecs.ContainerImage.from_ecr_repository(repository, tag="latest"),
@@ -208,6 +233,9 @@ class CatalogStack(Stack):
                 # MA-156 (MA-42) ---------------------------------------
                 "CATALOG_EVENT_BUS_NAME": "default",
                 "CATALOG_EVENT_SOURCE": "catalog",
+                # Product image uploads.
+                "CATALOG_IMAGE_BUCKET": image_bucket.bucket_name,
+                "CATALOG_IMAGE_PUBLIC_BASE_URL": f"https://{image_distribution.distribution_domain_name}",
                 # Placeholder — see module docstring point 2. Deploying
                 # with this unresolved will fail SQLAlchemy engine
                 # creation; a human must wire real composition first.
@@ -218,6 +246,7 @@ class CatalogStack(Stack):
         container.add_port_mappings(ecs.PortMapping(container_port=8003))
 
         stock_changed_queue.grant_consume_messages(task_definition.task_role)
+        image_bucket.grant_put(task_definition.task_role)
         # MA-156 FR-1 — catalog_event_publisher.py's CatalogUpdated
         # producer; nothing in this (nonexistent-until-now) stack granted
         # PutEvents before now (module docstring point 7).
@@ -365,6 +394,7 @@ class CatalogStack(Stack):
             ("/categories/{categoryId}", apigwv2.HttpMethod.PATCH, "UpdateCategoryIntegration"),
             ("/admin/products", apigwv2.HttpMethod.GET, "ListAdminProductsIntegration"),
             ("/products/{productId}/audit-log", apigwv2.HttpMethod.GET, "AuditLogIntegration"),
+            ("/admin/products/{productId}/image", apigwv2.HttpMethod.PUT, "UploadProductImageIntegration"),
         ):
             http_api.add_routes(
                 path=path,
