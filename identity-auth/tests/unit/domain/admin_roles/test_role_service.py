@@ -94,7 +94,7 @@ def _admin(roles):
 
 def test_super_admin_gets_every_page_including_user_and_role_management(repo):
     assert resolve_pages(_admin(["SuperAdmin"]), repo) == [
-        "customer_accounts", "inventory", "catalog", "users", "roles",
+        "customer_accounts", "inventory", "catalog", "orders", "transactions", "users", "roles",
     ]
 
 

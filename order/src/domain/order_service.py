@@ -37,7 +37,7 @@ placeholder.
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from adapters.interfaces import (
@@ -47,7 +47,7 @@ from adapters.interfaces import (
 )
 from adapters.logging_metrics import LoggingMetricsRecorder
 from adapters.order_repository import decode_cursor, new_order_id
-from domain.cutoff import delivery_cutoff_moment, delivery_cutoff_passed
+from domain.cutoff import IST, delivery_cutoff_moment, delivery_cutoff_passed
 from domain.exceptions import (
     CutoffPassedError,
     DebitNotFoundError,
@@ -63,7 +63,14 @@ from domain.exceptions import (
     ValidationError,
     WalletUnavailableError,
 )
-from domain.models import CancelReason, Order, OrdersPage, OrderStatus, RefundState
+from domain.models import (
+    CancelReason,
+    Order,
+    OrderSource,
+    OrdersPage,
+    OrderStatus,
+    RefundState,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +447,143 @@ class OrderService:
         )
         self._metrics.emit("order.cancel.count", outcome=outcome)
 
+    # --- Admin portal: Orders page ---
+
+    def admin_list(
+        self,
+        *,
+        status: str | None,
+        source: str | None,
+        user_id: str | None,
+        order_id: str | None,
+        delivery_from: date | None,
+        delivery_to: date | None,
+        page: int,
+        page_size: int,
+        now: datetime | None = None,
+    ) -> dict:
+        if status is not None and status not in {s.value for s in OrderStatus}:
+            raise ValidationError(f"status must be one of {sorted(s.value for s in OrderStatus)}")
+        if source is not None and source not in {s.value for s in OrderSource}:
+            raise ValidationError(f"source must be one of {sorted(s.value for s in OrderSource)}")
+        if page < 1:
+            raise ValidationError("page must be >= 1")
+        if not 1 <= page_size <= 100:
+            raise ValidationError("pageSize must be between 1 and 100")
+        if delivery_from and delivery_to and delivery_from > delivery_to:
+            raise ValidationError("deliveryFrom must be on or before deliveryTo")
+        result = self._repo.list_admin(
+            status=status,
+            source=source,
+            user_id=(user_id or "").strip() or None,
+            order_id=(order_id or "").strip() or None,
+            delivery_from=delivery_from,
+            delivery_to=delivery_to,
+            page=page,
+            page_size=page_size,
+        )
+        now = now or datetime.now(UTC)
+        return {
+            "items": [self._serialize_admin(o, now) for o in result.items],
+            "total": result.total,
+            "page": result.page,
+            "pageSize": result.page_size,
+        }
+
+    def admin_get(self, order_id: str, now: datetime | None = None) -> dict:
+        order = self._repo.get(order_id)
+        if order is None:
+            raise OrderNotFoundError(f"No order {order_id!r}")
+        return self._serialize_admin(order, now or datetime.now(UTC))
+
+    def admin_cancel(
+        self,
+        order_id: str,
+        admin_id: str,
+        note: object,
+        now: datetime,
+        correlation_id: str,
+    ) -> dict:
+        """Cancel from the admin portal. Allowed for a CONFIRMED order up to
+        and including its delivery day (IST), so later than a customer's own
+        cut-off: an admin cancels for the customer (they called, nobody was
+        home). Same refund flow as a customer cancel: the wallet is refunded
+        now, or by the sweep if Wallet can't be reached. A repeat cancel of an
+        order an admin already cancelled is a replay."""
+        if not isinstance(note, str) or not note.strip():
+            raise ValidationError("A reason is required to cancel an order")
+        note = note.strip()
+        if len(note) > 500:
+            raise ValidationError("Reason must be at most 500 characters")
+        order = self._repo.get(order_id)
+        if self._check_admin_cancellable(order, order_id, now):
+            return self._admin_replay(order, now, correlation_id)
+
+        refund_state = RefundState.PENDING if order.amount_paise > 0 else RefundState.NOT_REQUIRED
+        won = self._repo.cancel_by_admin(
+            order.id,
+            admin_id=admin_id,
+            note=note,
+            now=now,
+            refund_state=refund_state,
+            outbox_payload=_order_cancelled_payload(
+                order, None, refund_state, now, correlation_id, cancelled_by="ADMIN"
+            ),
+        )
+        if not won:
+            order = self._repo.get(order_id)
+            self._check_admin_cancellable(order, order_id, now)  # raises unless a replay
+            return self._admin_replay(order, now, correlation_id)
+
+        if refund_state == RefundState.PENDING:
+            self.finish_refund(order, correlation_id)
+        cancelled = self._repo.get(order.id)
+        self._log_cancel(cancelled, "admin_cancelled", correlation_id)
+        return self._serialize_admin(cancelled, now)
+
+    def _check_admin_cancellable(self, order: Order | None, order_id: str, now: datetime) -> bool:
+        if order is None:
+            raise OrderNotFoundError(f"No order {order_id!r}")
+        if order.is_admin_cancelled:
+            return True
+        if order.status != OrderStatus.CONFIRMED:
+            raise OrderNotCancellableError(
+                "Only a confirmed order can be cancelled", {"status": order.status.value}
+            )
+        if not _admin_can_still_cancel(order, now):
+            raise OrderNotCancellableError(
+                "This order's delivery date has passed", {"status": order.status.value}
+            )
+        return False
+
+    def _admin_replay(self, order: Order, now: datetime, correlation_id: str) -> dict:
+        if order.refund_state == RefundState.PENDING:
+            self.finish_refund(order, correlation_id)
+            order = self._repo.get(order.id)
+        self._log_cancel(order, "admin_replayed", correlation_id)
+        return self._serialize_admin(order, now)
+
+    def _serialize_admin(self, order: Order, now: datetime) -> dict:
+        data = _serialize(order, now, self._cutoff_hour_ist)
+        data.update(
+            {
+                "userId": order.user_id,
+                "chargeState": order.charge_state.value if order.charge_state else None,
+                "refundedAt": _iso(order.refunded_at),
+                "cancelledBy": (
+                    "ADMIN" if order.is_admin_cancelled
+                    else "CUSTOMER" if order.is_customer_cancelled
+                    else None
+                ),
+                "cancelledByAdminId": order.cancelled_by_admin_id,
+                "adminCancelNote": order.admin_cancel_note,
+                "adminCanCancel": (
+                    order.status == OrderStatus.CONFIRMED and _admin_can_still_cancel(order, now)
+                ),
+            }
+        )
+        return data
+
     # --- FR-3: read APIs ---
 
     def get(self, order_id: str, user_id: str, now: datetime | None = None) -> dict:
@@ -486,12 +630,18 @@ def _parse_reason(reason: object) -> CancelReason | None:
     )
 
 
+def _admin_can_still_cancel(order: Order, now: datetime) -> bool:
+    """Up to and including the delivery day, in IST."""
+    return order.delivery_date >= now.astimezone(IST).date()
+
+
 def _order_cancelled_payload(
     order: Order,
     reason: CancelReason | None,
     refund_state: RefundState,
     now: datetime,
     correlation_id: str,
+    cancelled_by: str = "CUSTOMER",
 ) -> dict:
     """MA-154 FR-6. `items` lists every line, a subscription order's single
     product included: the schema has no productId, and consumers (e.g.
@@ -511,7 +661,7 @@ def _order_cancelled_payload(
         ],
         "amountPaise": order.amount_paise,
         "deliveryDate": order.delivery_date.isoformat(),
-        "cancelledBy": "CUSTOMER",
+        "cancelledBy": cancelled_by,
         "cancelReason": reason.value if reason else None,
         "refundState": refund_state.value,
     }

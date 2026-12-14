@@ -754,6 +754,25 @@ class SqlAlchemyUserRepository:
         last_status_change_at = last_change_row[0] if last_change_row else None
         return _row_to_customer_account(row, last_status_change_at=last_status_change_at)
 
+    def find_customers_by_subs(self, cognito_subs: list[str]) -> list[CustomerAccount]:
+        """The customers with these Cognito subs (unknown subs are skipped).
+        Orders, wallet entries and payments are keyed by sub, so the admin
+        portal resolves names through this."""
+        if not cognito_subs:
+            return []
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(users_table).where(users_table.c.cognito_sub.in_(cognito_subs))
+                ).fetchall()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "user_repository.find_customers_by_subs failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to look up customers") from exc
+        return [_row_to_customer_account(row, last_status_change_at=None) for row in rows]
+
     def find_customer_id_by_mobile(self, mobile: str) -> str | None:
         try:
             with self._engine.connect() as conn:

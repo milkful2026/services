@@ -117,11 +117,13 @@ admin_role_page_table = Table(
     Column("page_key", String(64), primary_key=True),
 )
 
-# Mirrors the seed rows in migration 0003 so the SQLite test schema starts
-# from the same five roles production does.
+# Mirrors the seed rows in migrations 0003 and 0004 so the SQLite test
+# schema starts from the same five roles production does.
 DEFAULT_ROLES: tuple[tuple[str, str, str | None, bool, tuple[str, ...]], ...] = (
     ("role-superadmin", SUPER_ADMIN_ROLE, "Full access, including user and role management", True, ()),
-    ("role-ops", "Ops", "Day-to-day operations", False, ("customer_accounts", "inventory", "catalog")),
+    ("role-ops", "Ops", "Day-to-day operations", False, (
+        "customer_accounts", "inventory", "catalog", "orders", "transactions",
+    )),
     ("role-finance", "Finance", None, False, ()),
     ("role-support", "Support", None, False, ()),
     ("role-marketing", "Marketing", None, False, ()),

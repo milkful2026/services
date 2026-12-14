@@ -138,3 +138,10 @@ class WalletProvisioningPendingError(WalletError):
 
     error_code = "WALLET_PROVISIONING_PENDING"
     http_status = 503
+
+
+class AdminQueryError(WalletError):
+    """A bad filter or page on an admin list."""
+
+    error_code = "VALIDATION_ERROR"
+    http_status = 400

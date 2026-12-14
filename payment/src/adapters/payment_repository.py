@@ -28,7 +28,14 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 
 from domain.exceptions import ServiceUnavailableError
-from domain.models import Payment, PaymentMethod, PaymentStatus, Purpose
+from domain.models import (
+    AdminPaymentsPage,
+    Payment,
+    PaymentEventSummary,
+    PaymentMethod,
+    PaymentStatus,
+    Purpose,
+)
 
 metadata = MetaData()
 
@@ -344,6 +351,57 @@ class SqlAlchemyPaymentRepository(SqlAlchemyOperationMixin):
         return None if row is None else _row_to_payment(row)
 
     # --- outbox (used by the publisher handler) ---
+
+    def list_admin(
+        self,
+        *,
+        status: str | None,
+        purpose: str | None,
+        user_id: str | None,
+        created_from: datetime | None,
+        created_before: datetime | None,
+        page: int,
+        page_size: int,
+    ) -> AdminPaymentsPage:
+        """Every customer's payments, newest first, filtered, one page at a
+        time (the admin portal's Transactions > Payments tab)."""
+        conditions = []
+        if status:
+            conditions.append(payments_table.c.status == status)
+        if purpose:
+            conditions.append(payments_table.c.purpose == purpose)
+        if user_id:
+            conditions.append(payments_table.c.user_id == user_id)
+        if created_from is not None:
+            conditions.append(payments_table.c.created_at >= created_from)
+        if created_before is not None:
+            conditions.append(payments_table.c.created_at < created_before)
+        with self._db_operation("list_admin", "Failed to load payments"):
+            with self._engine.connect() as conn:
+                total = conn.execute(
+                    select(func.count()).select_from(payments_table).where(*conditions)
+                ).scalar_one()
+                rows = conn.execute(
+                    select(payments_table)
+                    .where(*conditions)
+                    .order_by(payments_table.c.created_at.desc(), payments_table.c.id.desc())
+                    .limit(page_size)
+                    .offset((page - 1) * page_size)
+                ).fetchall()
+        return AdminPaymentsPage(
+            items=[_row_to_payment(r) for r in rows], total=int(total), page=page,
+            page_size=page_size,
+        )
+
+    def list_event_summaries(self, payment_id: str) -> list[PaymentEventSummary]:
+        with self._db_operation("list_event_summaries", "Failed to load payment events"):
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(payment_events_table.c.source, payment_events_table.c.received_at)
+                    .where(payment_events_table.c.payment_id == payment_id)
+                    .order_by(payment_events_table.c.id)
+                ).fetchall()
+        return [PaymentEventSummary(source=r.source, received_at=r.received_at) for r in rows]
 
     def fetch_unpublished(self, limit: int = 20) -> list[dict]:
         with self._db_operation("fetch_unpublished", "Failed to read outbox"):

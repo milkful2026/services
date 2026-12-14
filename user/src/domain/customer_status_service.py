@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _VALID_STATUSES = {s.value for s in CustomerStatus}
 _BULK_ACTIONS = {"suspend", "deactivate", "reactivate"}
 _SWEEP_ACTOR = "system:suspension-sweep"
+_MAX_LOOKUP = 100
 
 
 def _validate_status_filter(status: str) -> None:
@@ -83,6 +84,27 @@ class CustomerStatusService:
         account.addresses = self._user_repository.get_addresses(customer_id)
         account.profile_history = self._user_repository.get_profile_history(customer_id)
         return account
+
+    # --- Admin portal: names for orders / transactions ---
+
+    def lookup_customers(
+        self, cognito_subs: list[str], mobile: str | None
+    ) -> list[CustomerAccount]:
+        """Customers by Cognito sub (at most 100), or the one with this
+        mobile number (10 digits or +91 and 10 digits)."""
+        if mobile is not None:
+            digits = "".join(ch for ch in mobile if ch.isdigit())
+            if len(digits) == 12 and digits.startswith("91"):
+                digits = digits[2:]
+            if len(digits) != 10:
+                raise ValidationError("Enter a 10-digit mobile number")
+            customer_id = self._user_repository.find_customer_id_by_mobile(f"+91{digits}")
+            account = self._user_repository.get_customer_by_id(customer_id) if customer_id else None
+            return [account] if account else []
+        subs = list(dict.fromkeys(s for s in cognito_subs if s))
+        if len(subs) > _MAX_LOOKUP:
+            raise ValidationError(f"Look up at most {_MAX_LOOKUP} customers at a time")
+        return self._user_repository.find_customers_by_subs(subs)
 
     # --- FR-3: suspend ---
 

@@ -45,3 +45,23 @@ class Payment:
     captured_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+@dataclass
+class AdminPaymentsPage:
+    """One page of the admin Transactions > Payments list, newest first."""
+
+    items: list[Payment]
+    total: int
+    page: int
+    page_size: int
+
+
+@dataclass
+class PaymentEventSummary:
+    """When and from where a payment event arrived. The raw payload is
+    deliberately left out of the admin view: Razorpay payloads carry the
+    payer's contact details and card/bank metadata."""
+
+    source: str
+    received_at: datetime | None

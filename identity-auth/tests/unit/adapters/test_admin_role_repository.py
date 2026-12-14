@@ -40,7 +40,9 @@ def test_schema_starts_with_the_five_seeded_roles(roles):
     assert [r.name for r in listed] == ["SuperAdmin", "Finance", "Marketing", "Ops", "Support"]
     assert listed[0].is_system is True
     ops = next(r for r in listed if r.name == "Ops")
-    assert ops.pages == ["customer_accounts", "inventory", "catalog"]  # display order
+    assert ops.pages == [  # display order
+        "customer_accounts", "inventory", "catalog", "orders", "transactions",
+    ]
 
 
 def test_create_get_and_find_by_name(roles):

@@ -134,7 +134,9 @@ def test_super_admin_gets_every_page():
 
     assert result["isAuthorized"] is True
     assert result["context"]["roles"] == "SuperAdmin"
-    assert result["context"]["pages"] == "customer_accounts,inventory,catalog,users,roles"
+    assert result["context"]["pages"] == (
+        "customer_accounts,inventory,catalog,orders,transactions,users,roles"
+    )
 
 
 def test_multiple_roles_get_union_of_pages():

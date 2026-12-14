@@ -457,7 +457,9 @@ def test_custom_role_grants_pages_through_me_access(wired_env, admin_engine, adm
     listed = json.loads(role_list_handler.handler(_authorized_event(None, caller, method_body=False), None)["body"])
     warehouse = next(r for r in listed["data"]["items"] if r["name"] == "Warehouse")
     assert warehouse["userCount"] == 1
-    assert [p["key"] for p in listed["data"]["pages"]] == ["customer_accounts", "inventory", "catalog"]
+    assert [p["key"] for p in listed["data"]["pages"]] == [
+        "customer_accounts", "inventory", "catalog", "orders", "transactions",
+    ]
 
 
 def test_role_endpoints_forbidden_for_non_super_admin(wired_env, admin_engine):

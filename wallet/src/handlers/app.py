@@ -6,8 +6,10 @@ import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from shared.handlers.admin_auth import install_admin_auth
 
 from domain.exceptions import WalletError
+from handlers.admin_wallet_handlers import router as admin_wallet_router
 from handlers.dto import error_envelope
 from handlers.health import consumer_health
 from handlers.internal_handlers import router as internal_router
@@ -16,6 +18,8 @@ from handlers.wallet_handlers import router as wallet_router
 app = FastAPI(title="Wallet Service")
 app.include_router(wallet_router)
 app.include_router(internal_router)
+app.include_router(admin_wallet_router)
+install_admin_auth(app, "WALLET")
 
 if os.environ.get("WALLET_CORS_ALLOW_ALL", "").lower() == "true":
     app.add_middleware(

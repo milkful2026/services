@@ -6,9 +6,11 @@ import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from shared.handlers.admin_auth import install_admin_auth
 
 from config.env import get_settings
 from domain.exceptions import OrderError
+from handlers.admin_order_handlers import router as admin_order_router
 from handlers.checkout_handlers import router as checkout_router
 from handlers.dto import error_envelope
 from handlers.health import consumer_health, sweep_health
@@ -19,6 +21,8 @@ app = FastAPI(title="Order Service")
 # future /orders/{id} write route.
 app.include_router(checkout_router)
 app.include_router(order_router)
+app.include_router(admin_order_router)
+install_admin_auth(app, "ORDER")
 
 if os.environ.get("ORDER_CORS_ALLOW_ALL", "").lower() == "true":
     app.add_middleware(

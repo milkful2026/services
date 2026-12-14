@@ -48,9 +48,11 @@ from domain.checkout_models import (
 )
 from domain.exceptions import CheckoutInProgressError, LeaseLostError, ServiceUnavailableError
 from domain.models import (
+    FAILURE_ADMIN_CANCELLED,
     FAILURE_CUSTOMER_CANCELLED,
     FAILURE_CUTOFF_PASSED,
     FAILURE_SWEEP_EXHAUSTED,
+    AdminOrdersPage,
     CancelReason,
     ChargeState,
     Order,
@@ -102,6 +104,9 @@ orders_table = Table(
     Column("cancelled_at", DateTime(timezone=True), nullable=True),
     Column("refund_state", Text, nullable=True),
     Column("refunded_at", DateTime(timezone=True), nullable=True),
+    # Admin cancel (0005_admin_cancel.sql).
+    Column("cancelled_by_admin_id", String(64), nullable=True),
+    Column("admin_cancel_note", Text, nullable=True),
     UniqueConstraint(
         "subscription_id", "delivery_date", name="uq_orders_subscription_delivery_date"
     ),
@@ -375,6 +380,55 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                     return None
                 items = self._load_items(conn, [row.id]).get(row.id, [])
         return _row_to_order(row, items)
+
+    def list_admin(
+        self,
+        *,
+        status: str | None,
+        source: str | None,
+        user_id: str | None,
+        order_id: str | None,
+        delivery_from: date | None,
+        delivery_to: date | None,
+        page: int,
+        page_size: int,
+    ) -> AdminOrdersPage:
+        """The admin Orders list: every customer's orders, newest first,
+        filtered, one page at a time (offset paging: admins jump to a page,
+        and the list is small next to a customer's keyset-paged history)."""
+        conditions = []
+        if status:
+            conditions.append(orders_table.c.status == status)
+        if source:
+            conditions.append(orders_table.c.source == source)
+        if user_id:
+            conditions.append(orders_table.c.user_id == user_id)
+        if order_id:
+            pattern = f"%{_escape_like(order_id)}%"
+            conditions.append(orders_table.c.id.ilike(pattern, escape="\\"))
+        if delivery_from:
+            conditions.append(orders_table.c.delivery_date >= delivery_from)
+        if delivery_to:
+            conditions.append(orders_table.c.delivery_date <= delivery_to)
+        with self._db_operation("list_admin", "Failed to load orders"):
+            with self._engine.connect() as conn:
+                total = conn.execute(
+                    select(func.count()).select_from(orders_table).where(*conditions)
+                ).scalar_one()
+                rows = conn.execute(
+                    select(orders_table)
+                    .where(*conditions)
+                    .order_by(orders_table.c.seq.desc())
+                    .limit(page_size)
+                    .offset((page - 1) * page_size)
+                ).fetchall()
+                items = self._load_items(conn, [r.id for r in rows]) if rows else {}
+        return AdminOrdersPage(
+            items=[_row_to_order(r, items.get(r.id, [])) for r in rows],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+        )
 
     def list_for_user(
         self, user_id: str, subscription_id: str | None, limit: int, before_seq: int | None
@@ -790,7 +844,52 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
         OrderCancelled outbox row, in one transaction. False (nothing
         written) when the order wasn't CONFIRMED any more: a concurrent cancel
         or another transition won, and the caller re-reads."""
-        with self._db_operation("cancel_by_customer", "Failed to cancel order"):
+        return self._cancel_confirmed(
+            order_id,
+            {
+                "failure_reason": FAILURE_CUSTOMER_CANCELLED,
+                "cancel_reason": reason.value if reason else None,
+            },
+            now=now,
+            refund_state=refund_state,
+            outbox_payload=outbox_payload,
+        )
+
+    def cancel_by_admin(
+        self,
+        order_id: str,
+        *,
+        admin_id: str,
+        note: str,
+        now: datetime,
+        refund_state: RefundState,
+        outbox_payload: dict,
+    ) -> bool:
+        """The admin portal's cancel: same transaction and refund flow as a
+        customer cancel, recording the admin and their note instead of a
+        customer reason."""
+        return self._cancel_confirmed(
+            order_id,
+            {
+                "failure_reason": FAILURE_ADMIN_CANCELLED,
+                "cancelled_by_admin_id": admin_id,
+                "admin_cancel_note": note,
+            },
+            now=now,
+            refund_state=refund_state,
+            outbox_payload=outbox_payload,
+        )
+
+    def _cancel_confirmed(
+        self,
+        order_id: str,
+        values: dict,
+        *,
+        now: datetime,
+        refund_state: RefundState,
+        outbox_payload: dict,
+    ) -> bool:
+        with self._db_operation("cancel", "Failed to cancel order"):
             with self._engine.begin() as conn:
                 result = conn.execute(
                     orders_table.update()
@@ -800,10 +899,9 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                     )
                     .values(
                         status=OrderStatus.CANCELLED.value,
-                        failure_reason=FAILURE_CUSTOMER_CANCELLED,
-                        cancel_reason=reason.value if reason else None,
                         cancelled_at=now.astimezone(UTC),
                         refund_state=refund_state.value,
+                        **values,
                     )
                 )
                 if result.rowcount != 1:
@@ -1103,6 +1201,8 @@ def _row_to_order(row, items: list[OrderItem] | None = None) -> Order:
         cancelled_at=row.cancelled_at,
         refund_state=RefundState(row.refund_state) if row.refund_state else None,
         refunded_at=row.refunded_at,
+        cancelled_by_admin_id=row.cancelled_by_admin_id,
+        admin_cancel_note=row.admin_cancel_note,
     )
 
 
@@ -1128,3 +1228,8 @@ def _row_to_checkout(row) -> Checkout:
         claim_owner=row.claim_owner,
         last_sweep_error=row.last_sweep_error,
     )
+
+
+def _escape_like(value: str) -> str:
+    """A search term matched literally inside LIKE (its % and _ escaped)."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

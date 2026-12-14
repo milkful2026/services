@@ -49,6 +49,7 @@ def test_lambdas_exist_for_each_handler(template):
         "handlers.admin_customers.reactivate_handler.handler",
         "handlers.admin_customers.bulk_status_handler.handler",
         "handlers.admin_customers.create_handler.handler",
+        "handlers.admin_customers.lookup_handler.handler",
         "handlers.suspension_sweep_handler.handler",
         # Profile editing
         "handlers.my_profile.update_profile_handler.handler",
@@ -69,6 +70,7 @@ def test_aurora_serverless_v2_cluster(template):
 _ADMIN_CUSTOMER_ROUTE_KEYS = {
     "GET /v1/admin/customers",
     "POST /v1/admin/customers",
+    "GET /v1/admin/customers/lookup",
     "GET /v1/admin/customers/{id}",
     "POST /v1/admin/customers/{id}/suspend",
     "POST /v1/admin/customers/{id}/deactivate",
@@ -79,7 +81,7 @@ _ADMIN_CUSTOMER_ROUTE_KEYS = {
 
 def test_public_routes_have_jwt_authorizer_attached(template):
     routes = template.find_resources("AWS::ApiGatewayV2::Route")
-    assert len(routes) == 16  # 10 + 5 profile-editing + admin add customer
+    assert len(routes) == 17  # 10 + 5 profile-editing + admin add customer + lookup
     public_routes = {
         k: v
         for k, v in routes.items()
