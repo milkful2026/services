@@ -4,7 +4,7 @@ never imports SQLAlchemy, boto3, or the Razorpay SDK directly."""
 from contextlib import AbstractContextManager
 from typing import Protocol
 
-from domain.models import Payment
+from domain.models import AdminPaymentsPage, Payment, PaymentEventSummary
 
 
 class LockedPaymentPort(Protocol):
@@ -83,6 +83,13 @@ class PaymentRepositoryPort(Protocol):
     ) -> list[Payment]: ...
 
     def get(self, payment_id: str) -> Payment | None: ...
+
+    def list_admin(self, **filters) -> AdminPaymentsPage:
+        """Admin Transactions > Payments: every customer's payments, newest
+        first, filtered and paged."""
+        ...
+
+    def list_event_summaries(self, payment_id: str) -> list[PaymentEventSummary]: ...
 
 
 class PaymentGatewayPort(Protocol):

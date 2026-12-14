@@ -3,6 +3,7 @@
 AWS, DB, or network.
 """
 
+import os
 from datetime import UTC, datetime
 
 import pytest
@@ -290,3 +291,9 @@ def checkout_service(
         cutoff_hour_ist=20,
         subscription_min_balance_paise=50_000,
     )
+
+
+# The admin route tests send X-Admin-* headers as API Gateway would
+# (shared/handlers/admin_auth.py trusts them only behind the gateway).
+# conftest runs before any test module imports handlers.app.
+os.environ.setdefault("ORDER_ADMIN_HEADERS_FROM_GATEWAY", "true")

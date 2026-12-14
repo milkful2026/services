@@ -9,6 +9,7 @@ migrations/0001_wallets_ledger.sql + 0002_debit_voids.sql by hand.
 import base64
 import json
 import uuid
+from datetime import datetime
 
 from shared.adapters.db_operation import SqlAlchemyOperationMixin
 from shared.adapters.json_column import JSONColumn
@@ -40,6 +41,7 @@ from domain.exceptions import (
     WalletProvisioningPendingError,
 )
 from domain.models import (
+    AdminLedgerPage,
     DebitOutcome,
     DebitResult,
     DebitVoid,
@@ -599,6 +601,50 @@ class SqlAlchemyWalletRepository(SqlAlchemyOperationMixin):
             with self._engine.connect() as conn:
                 rows = conn.execute(stmt).fetchall()
         return [_row_to_entry(r) for r in rows]
+
+    def list_ledger_admin(
+        self,
+        *,
+        types: frozenset[LedgerType] | None,
+        user_id: str | None,
+        created_from: datetime | None,
+        created_before: datetime | None,
+        page: int,
+        page_size: int,
+    ) -> AdminLedgerPage:
+        """Every customer's ledger entries, newest first, filtered, one page
+        at a time (the admin portal's Transactions > Wallet tab)."""
+        joined = ledger_entries_table.join(
+            wallets_table, ledger_entries_table.c.wallet_id == wallets_table.c.id
+        )
+        conditions = []
+        if types is not None:
+            conditions.append(ledger_entries_table.c.type.in_(sorted(t.value for t in types)))
+        if user_id:
+            conditions.append(wallets_table.c.user_id == user_id)
+        if created_from is not None:
+            conditions.append(ledger_entries_table.c.created_at >= created_from)
+        if created_before is not None:
+            conditions.append(ledger_entries_table.c.created_at < created_before)
+        with self._db_operation("list_ledger_admin", "Failed to load transactions"):
+            with self._engine.connect() as conn:
+                total = conn.execute(
+                    select(func.count()).select_from(joined).where(*conditions)
+                ).scalar_one()
+                rows = conn.execute(
+                    select(ledger_entries_table, wallets_table.c.user_id)
+                    .select_from(joined)
+                    .where(*conditions)
+                    .order_by(ledger_entries_table.c.id.desc())
+                    .limit(page_size)
+                    .offset((page - 1) * page_size)
+                ).fetchall()
+        items = []
+        for row in rows:
+            entry = _row_to_entry(row)
+            entry.user_id = row.user_id
+            items.append(entry)
+        return AdminLedgerPage(items=items, total=int(total), page=page, page_size=page_size)
 
     # --- outbox (used by the publisher handler) ---
 

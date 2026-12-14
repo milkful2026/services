@@ -28,6 +28,8 @@ ASSIGNABLE_PAGES: dict[str, str] = {
     "customer_accounts": "Customer Accounts",
     "inventory": "Inventory",
     "catalog": "Catalog",
+    "orders": "Orders",
+    "transactions": "Transactions",
 }
 
 # Never assignable to a custom role: anyone who can manage admin users or

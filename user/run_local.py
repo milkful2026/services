@@ -115,6 +115,7 @@ import handlers.admin_customers.create_handler as admin_customer_create_handler 
 import handlers.admin_customers.deactivate_handler as admin_customer_deactivate_handler  # noqa: E402
 import handlers.admin_customers.detail_handler as admin_customer_detail_handler  # noqa: E402
 import handlers.admin_customers.list_handler as admin_customer_list_handler  # noqa: E402
+import handlers.admin_customers.lookup_handler as admin_customer_lookup_handler  # noqa: E402
 import handlers.admin_customers.reactivate_handler as admin_customer_reactivate_handler  # noqa: E402
 import handlers.admin_customers.suspend_handler as admin_customer_suspend_handler  # noqa: E402
 
@@ -126,6 +127,10 @@ ROUTES.update(
         ),
         ("POST", "/v1/admin/customers"): (
             admin_customer_create_handler.handler,
+            _local_admin_authorizer,
+        ),
+        ("GET", "/v1/admin/customers/lookup"): (
+            admin_customer_lookup_handler.handler,
             _local_admin_authorizer,
         ),
         ("GET", "/v1/admin/customers/{id}"): (

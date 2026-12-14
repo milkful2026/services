@@ -24,6 +24,8 @@ FAILURE_CUTOFF_PASSED = "CUTOFF_PASSED"
 FAILURE_SWEEP_EXHAUSTED = "SWEEP_EXHAUSTED"
 # MA-154: the customer cancelled a CONFIRMED order before the cut-off.
 FAILURE_CUSTOMER_CANCELLED = "CUSTOMER_CANCELLED"
+# Cancelled by an admin from the portal (0005_admin_cancel.sql).
+FAILURE_ADMIN_CANCELLED = "ADMIN_CANCELLED"
 
 
 class CancelReason(StrEnum):
@@ -98,12 +100,22 @@ class Order:
     cancelled_at: datetime | None = None
     refund_state: RefundState | None = None
     refunded_at: datetime | None = None
+    # Admin cancel (0005_admin_cancel.sql).
+    cancelled_by_admin_id: str | None = None
+    admin_cancel_note: str | None = None
 
     @property
     def is_customer_cancelled(self) -> bool:
         return (
             self.status == OrderStatus.CANCELLED
             and self.failure_reason == FAILURE_CUSTOMER_CANCELLED
+        )
+
+    @property
+    def is_admin_cancelled(self) -> bool:
+        return (
+            self.status == OrderStatus.CANCELLED
+            and self.failure_reason == FAILURE_ADMIN_CANCELLED
         )
 
     def item_list(self) -> list[OrderItem]:
@@ -172,3 +184,13 @@ class Voided:
     """MA-142 — Wallet voided the order: no debit for it can ever commit."""
 
     voided_at: datetime
+
+
+@dataclass
+class AdminOrdersPage:
+    """One page of the admin Orders list, newest first."""
+
+    items: list[Order]
+    total: int
+    page: int
+    page_size: int

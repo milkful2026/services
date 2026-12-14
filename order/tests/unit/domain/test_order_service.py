@@ -460,3 +460,163 @@ class TestCancellableUntil:
         _materialize(service)
         listed = service.list_for_user("user-1", None, None, None, now=_BEFORE)
         assert [o["cancellableUntil"] for o in listed["items"]] == [None]
+
+
+# --- Admin portal: Orders page ---
+
+_DELIVERY_DAY_EVENING = datetime(2026, 2, 1, 17, 0, tzinfo=UTC)  # 22:30 IST on the delivery day
+_DAY_AFTER = datetime(2026, 2, 1, 19, 0, tzinfo=UTC)  # 00:30 IST the next day
+
+
+def _admin_cancel(service, order_id, *, reason="Customer called: away this week", now=_CUTOFF):
+    return service.admin_cancel(order_id, "admin-7", reason, now, "corr-admin")
+
+
+class TestAdminCancel:
+    def test_after_the_customer_cutoff_cancels_refunds_and_records_the_admin(
+        self, service, repo, wallet_client
+    ):
+        order = _confirmed(service, repo)
+
+        body = _admin_cancel(service, order.id, now=_DELIVERY_DAY_EVENING)
+
+        stored = repo.get(order.id)
+        assert stored.status == OrderStatus.CANCELLED
+        assert stored.failure_reason == "ADMIN_CANCELLED"
+        assert stored.cancel_reason is None
+        assert (stored.cancelled_by_admin_id, stored.admin_cancel_note) == (
+            "admin-7", "Customer called: away this week"
+        )
+        assert stored.refund_state == RefundState.REFUNDED
+        assert wallet_client.refund_calls == [("user-1", order.id, "cancel", order.amount_paise)]
+        assert body["cancelledBy"] == "ADMIN"
+        assert body["adminCancelNote"] == "Customer called: away this week"
+        assert body["adminCanCancel"] is False
+        [event] = _cancelled_events(repo)
+        jsonschema.validate(event["payload"], load_schema("OrderCancelled"))
+        assert event["payload"]["cancelledBy"] == "ADMIN"
+        assert event["payload"]["cancelReason"] is None
+
+    def test_repeat_is_a_replay_without_a_second_refund_or_event(
+        self, service, repo, wallet_client
+    ):
+        order = _confirmed(service, repo)
+        _admin_cancel(service, order.id)
+
+        body = _admin_cancel(service, order.id)
+
+        assert body["status"] == "CANCELLED"
+        assert len(wallet_client.refund_calls) == 1
+        assert len(_cancelled_events(repo)) == 1
+
+    def test_after_the_delivery_day_is_refused(self, service, repo):
+        order = _confirmed(service, repo)
+
+        with pytest.raises(OrderNotCancellableError):
+            _admin_cancel(service, order.id, now=_DAY_AFTER)
+
+        assert repo.get(order.id).status == OrderStatus.CONFIRMED
+
+    @pytest.mark.parametrize("reason", [None, "", "   ", 5, "x" * 501])
+    def test_a_reason_is_required(self, service, repo, reason):
+        order = _confirmed(service, repo)
+
+        with pytest.raises(ValidationError):
+            _admin_cancel(service, order.id, reason=reason)
+
+        assert repo.get(order.id).status == OrderStatus.CONFIRMED
+
+    def test_customer_cancelled_order_is_not_cancellable_again(self, service, repo):
+        order = _confirmed(service, repo)
+        _cancel(service, order.id)
+
+        with pytest.raises(OrderNotCancellableError):
+            _admin_cancel(service, order.id)
+
+    def test_payment_failed_is_not_cancellable(self, service, repo, wallet_client):
+        wallet_client.result_status = "INSUFFICIENT_BALANCE"
+        _materialize(service)
+        order = repo.get_by_subscription_and_date("sub-1", DELIVERY_DATE)
+
+        with pytest.raises(OrderNotCancellableError):
+            _admin_cancel(service, order.id)
+
+    def test_unknown_order_is_404(self, service):
+        with pytest.raises(OrderNotFoundError):
+            _admin_cancel(service, "ord_missing")
+
+
+class TestAdminList:
+    def test_lists_every_customers_orders_newest_first_with_filters(
+        self, service, repo, engine, wallet_client
+    ):
+        _confirmed(service, repo, subscription_id="sub-1")
+        second = _confirmed(service, repo, subscription_id="sub-2")
+        _set(engine, second.id, user_id="user-2")
+        wallet_client.result_status = "INSUFFICIENT_BALANCE"
+        _materialize(service, subscription_id="sub-3")
+
+        everything = service.admin_list(
+            status=None, source=None, user_id=None, order_id=None,
+            delivery_from=None, delivery_to=None, page=1, page_size=20, now=_BEFORE,
+        )
+        assert everything["total"] == 3
+        assert [o["userId"] for o in everything["items"]] == ["user-1", "user-2", "user-1"]
+        assert everything["items"][0]["status"] == "PAYMENT_FAILED"  # newest first
+        assert everything["items"][1]["adminCanCancel"] is True
+
+        confirmed_for_user_1 = service.admin_list(
+            status="CONFIRMED", source="SUBSCRIPTION", user_id="user-1", order_id=None,
+            delivery_from=DELIVERY_DATE, delivery_to=DELIVERY_DATE, page=1, page_size=20,
+        )
+        assert confirmed_for_user_1["total"] == 1
+
+        paged = service.admin_list(
+            status=None, source=None, user_id=None, order_id=None,
+            delivery_from=None, delivery_to=None, page=2, page_size=2,
+        )
+        assert (paged["total"], len(paged["items"]), paged["page"]) == (3, 1, 2)
+
+    def test_search_by_part_of_the_order_id(self, service, repo):
+        order = _confirmed(service, repo)
+
+        found = service.admin_list(
+            status=None, source=None, user_id=None, order_id=order.id[-6:].upper(),
+            delivery_from=None, delivery_to=None, page=1, page_size=20,
+        )
+        missing = service.admin_list(
+            status=None, source=None, user_id=None, order_id="%",
+            delivery_from=None, delivery_to=None, page=1, page_size=20,
+        )
+
+        assert [o["orderId"] for o in found["items"]] == [order.id]
+        assert missing["total"] == 0  # % is matched literally
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            dict(status="SHIPPED"),
+            dict(source="MANUAL"),
+            dict(page=0),
+            dict(page_size=101),
+            dict(delivery_from=date(2026, 2, 2), delivery_to=date(2026, 2, 1)),
+        ],
+    )
+    def test_invalid_filters_are_rejected(self, service, overrides):
+        args = dict(
+            status=None, source=None, user_id=None, order_id=None,
+            delivery_from=None, delivery_to=None, page=1, page_size=20,
+        )
+        args.update(overrides)
+        with pytest.raises(ValidationError):
+            service.admin_list(**args)
+
+    def test_admin_get_returns_any_customers_order(self, service, repo, engine):
+        order = _confirmed(service, repo)
+        _set(engine, order.id, user_id="user-9")
+
+        body = service.admin_get(order.id, now=_BEFORE)
+
+        assert (body["orderId"], body["userId"], body["cancelledBy"]) == (order.id, "user-9", None)
+        with pytest.raises(OrderNotFoundError):
+            service.admin_get("ord_missing")

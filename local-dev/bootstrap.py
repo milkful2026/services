@@ -809,6 +809,10 @@ def main() -> None:
             # Local dev only — Flutter web's browser-origin CORS block,
             # same reasoning as inventory/catalog's identical entries.
             "WALLET_CORS_ALLOW_ALL": "true",
+            # Admin portal routes: identity-auth lookup standing in for API
+            # Gateway's admin authorizer (shared/handlers/admin_auth.py).
+            "WALLET_LOCAL_ADMIN_AUTH": "true",
+            "WALLET_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
         },
     )
     _write_env_file(
@@ -827,6 +831,10 @@ def main() -> None:
             # env vars; for a native run, copy payment/.env.local.example
             # and fill in rzp_test_* values yourself.
             "PAYMENT_CORS_ALLOW_ALL": "true",
+            # Admin portal routes: identity-auth lookup standing in for API
+            # Gateway's admin authorizer (shared/handlers/admin_auth.py).
+            "PAYMENT_LOCAL_ADMIN_AUTH": "true",
+            "PAYMENT_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
         },
     )
     _write_env_file(
@@ -867,6 +875,10 @@ def main() -> None:
             # Local dev only — Flutter web's browser-origin CORS block,
             # same reasoning as inventory/catalog/wallet's identical entries.
             "ORDER_CORS_ALLOW_ALL": "true",
+            # Admin portal routes: identity-auth lookup standing in for API
+            # Gateway's admin authorizer (shared/handlers/admin_auth.py).
+            "ORDER_LOCAL_ADMIN_AUTH": "true",
+            "ORDER_LOCAL_ADMIN_ACCESS_URL": ADMIN_ACCESS_URL,
         },
     )
     print("\nDone. Next: python apply_migrations.py, then start each service.")

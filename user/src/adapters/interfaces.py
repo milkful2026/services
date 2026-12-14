@@ -94,6 +94,10 @@ class UserRepositoryPort(Protocol):
         the join."""
         ...
 
+    def find_customers_by_subs(self, cognito_subs: list[str]) -> list[CustomerAccount]:
+        """Customers by Cognito sub; unknown subs are skipped."""
+        ...
+
     def find_customer_id_by_mobile(self, mobile: str) -> str | None:
         """The id of the customer already registered with this mobile
         number, any status, or None."""

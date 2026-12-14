@@ -8,7 +8,7 @@ PaymentConfirmed, GET /wallet/internal/limits).
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from adapters.wallet_repository import (
     SqlAlchemyWalletRepository,
@@ -18,6 +18,7 @@ from adapters.wallet_repository import (
 )
 from config.env import Settings
 from domain.exceptions import (
+    AdminQueryError,
     AlreadyDebitedError,
     DebitNotFoundError,
     DebitVoidedError,
@@ -199,6 +200,54 @@ class WalletService:
         entries = entries[:page_size]
         next_cursor = encode_cursor(entries[-1].id) if (has_more and entries) else None
         return TransactionsPage(items=entries, next_cursor=next_cursor)
+
+    # --- Admin portal: Transactions > Wallet ---
+
+    def admin_list_transactions(
+        self,
+        *,
+        types: str | None,
+        user_id: str | None,
+        date_from: date | None,
+        date_to: date | None,
+        page: int,
+        page_size: int,
+    ) -> dict:
+        """Every customer's wallet entries, newest first. `date_from` /
+        `date_to` are inclusive IST calendar days."""
+        type_filter = _parse_types(types) if types else None
+        if page < 1:
+            raise AdminQueryError("page must be >= 1")
+        if not 1 <= page_size <= _MAX_PAGE:
+            raise AdminQueryError(f"pageSize must be between 1 and {_MAX_PAGE}")
+        if date_from and date_to and date_from > date_to:
+            raise AdminQueryError("from must be on or before to")
+        result = self._repo.list_ledger_admin(
+            types=type_filter,
+            user_id=(user_id or "").strip() or None,
+            created_from=_ist_midnight(date_from) if date_from else None,
+            created_before=_ist_midnight(date_to + timedelta(days=1)) if date_to else None,
+            page=page,
+            page_size=page_size,
+        )
+        return {
+            "items": [
+                {
+                    "id": f"led_{e.id}",
+                    "userId": e.user_id,
+                    "type": e.type.value,
+                    "amountPaise": e.amount_paise,
+                    "balanceAfterPaise": e.balance_after_paise,
+                    "ref": e.ref,
+                    "description": render_description(e),
+                    "createdAt": e.created_at.isoformat() if e.created_at else None,
+                }
+                for e in result.items
+            ],
+            "total": result.total,
+            "page": result.page,
+            "pageSize": result.page_size,
+        }
 
     # --- MA-24 recharge consumer ---
 
@@ -492,3 +541,11 @@ def _parse_types(raw: str | None) -> frozenset[LedgerType] | None:
 
 def render_description(entry: LedgerEntry) -> str:
     return _DESCRIPTIONS.get(entry.type, entry.type.value)
+
+
+_IST = timezone(timedelta(hours=5, minutes=30))  # India has no DST
+
+
+def _ist_midnight(day: date) -> datetime:
+    """Start of `day` in IST, as an aware UTC datetime (stored times are UTC)."""
+    return datetime.combine(day, time(0), _IST).astimezone(UTC)

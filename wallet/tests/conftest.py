@@ -3,6 +3,8 @@
 No real AWS, DB, or network.
 """
 
+import os
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
@@ -78,3 +80,9 @@ def seed_wallet(engine, *, user_id="user-1", wallet_id="wal_1", balance_paise=0,
             )
         )
     return {"user_id": user_id, "wallet_id": wallet_id}
+
+
+# The admin route tests send X-Admin-* headers as API Gateway would
+# (shared/handlers/admin_auth.py trusts them only behind the gateway).
+# conftest runs before any test module imports handlers.app.
+os.environ.setdefault("WALLET_ADMIN_HEADERS_FROM_GATEWAY", "true")

@@ -3,6 +3,8 @@
 in for Razorpay — no real network/credentials needed for unit tests.
 """
 
+import os
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
@@ -119,3 +121,9 @@ def metrics():
 @pytest.fixture
 def service(repo, gateway, wallet_limits, metrics, settings):
     return PaymentService(repo, gateway, wallet_limits, metrics, settings)
+
+
+# The admin route tests send X-Admin-* headers as API Gateway would
+# (shared/handlers/admin_auth.py trusts them only behind the gateway).
+# conftest runs before any test module imports handlers.app.
+os.environ.setdefault("PAYMENT_ADMIN_HEADERS_FROM_GATEWAY", "true")

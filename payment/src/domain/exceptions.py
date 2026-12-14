@@ -67,3 +67,10 @@ class ServiceUnavailableError(PaymentError):
 
     error_code = "SERVICE_UNAVAILABLE"
     http_status = 503
+
+
+class AdminQueryError(PaymentError):
+    """A bad filter or page on an admin list."""
+
+    error_code = "VALIDATION_ERROR"
+    http_status = 400

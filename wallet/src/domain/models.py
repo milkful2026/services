@@ -42,6 +42,18 @@ class LedgerEntry:
     ref: str
     correlation_id: str | None
     created_at: datetime
+    # The wallet owner's Cognito sub; set only on the admin list.
+    user_id: str | None = None
+
+
+@dataclass
+class AdminLedgerPage:
+    """One page of the admin Transactions > Wallet list, newest first."""
+
+    items: list[LedgerEntry]
+    total: int
+    page: int
+    page_size: int
 
 
 @dataclass

@@ -256,6 +256,12 @@ class UserStack(Stack):
             handler="handlers.admin_customers.bulk_status_handler.handler",
             **common_lambda_kwargs,
         )
+        admin_customers_lookup_fn = lambda_.Function(
+            self,
+            "AdminCustomersLookupFunction",
+            handler="handlers.admin_customers.lookup_handler.handler",
+            **common_lambda_kwargs,
+        )
         # More sequential calls than any other handler (Inventory, several
         # Cognito calls, the DB): a longer timeout than the shared 10s.
         admin_customers_create_fn = lambda_.Function(
@@ -284,6 +290,7 @@ class UserStack(Stack):
             admin_customers_reactivate_fn,
             admin_customers_bulk_status_fn,
             admin_customers_create_fn,
+            admin_customers_lookup_fn,
             suspension_sweep_fn,
         )
 
@@ -311,6 +318,7 @@ class UserStack(Stack):
             admin_customers_reactivate_fn=admin_customers_reactivate_fn,
             admin_customers_bulk_status_fn=admin_customers_bulk_status_fn,
             admin_customers_create_fn=admin_customers_create_fn,
+            admin_customers_lookup_fn=admin_customers_lookup_fn,
             admin_authorizer_fn_arn=admin_authorizer_fn_arn,
             profile_fns=profile_fns,
         )
@@ -412,6 +420,7 @@ class UserStack(Stack):
         admin_customers_reactivate_fn: lambda_.Function,
         admin_customers_bulk_status_fn: lambda_.Function,
         admin_customers_create_fn: lambda_.Function,
+        admin_customers_lookup_fn: lambda_.Function,
         admin_authorizer_fn_arn: str,
         profile_fns: dict[str, lambda_.Function],
     ) -> apigwv2.HttpApi:
@@ -499,6 +508,14 @@ class UserStack(Stack):
             methods=[apigwv2.HttpMethod.POST],
             integration=apigwv2_integrations.HttpLambdaIntegration(
                 "AdminCustomersCreateIntegration", admin_customers_create_fn
+            ),
+            authorizer=admin_authorizer,
+        )
+        http_api.add_routes(
+            path="/v1/admin/customers/lookup",
+            methods=[apigwv2.HttpMethod.GET],
+            integration=apigwv2_integrations.HttpLambdaIntegration(
+                "AdminCustomersLookupIntegration", admin_customers_lookup_fn
             ),
             authorizer=admin_authorizer,
         )

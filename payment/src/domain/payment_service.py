@@ -8,11 +8,12 @@ ever advances a payment to CONFIRMING.
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from adapters.interfaces import PaymentGatewayPort, PaymentRepositoryPort, WalletLimitsPort
 from config.env import Settings
 from domain.exceptions import (
+    AdminQueryError,
     AmountOutOfRangeError,
     IdempotencyKeyReusedError,
     OrderMismatchError,
@@ -22,6 +23,9 @@ from domain.exceptions import (
 )
 from domain.metrics import MetricsPort
 from domain.models import Payment, PaymentStatus, Purpose
+
+_IST = timezone(timedelta(hours=5, minutes=30))  # India has no DST
+_MAX_ADMIN_PAGE = 100
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +320,71 @@ class PaymentService:
             "failureReason": payment.failure_reason,
         }
 
+    # --- Admin portal: Transactions > Payments ---
+
+    def admin_list(
+        self,
+        *,
+        status: str | None,
+        purpose: str | None,
+        user_id: str | None,
+        date_from: date | None,
+        date_to: date | None,
+        page: int,
+        page_size: int,
+    ) -> dict:
+        """Every customer's payments, newest first. `date_from` / `date_to`
+        are inclusive IST calendar days."""
+        if status is not None and status not in {s.value for s in PaymentStatus}:
+            raise AdminQueryError(f"status must be one of {sorted(s.value for s in PaymentStatus)}")
+        if purpose is not None and purpose not in {p.value for p in Purpose}:
+            raise AdminQueryError(f"purpose must be one of {sorted(p.value for p in Purpose)}")
+        if page < 1:
+            raise AdminQueryError("page must be >= 1")
+        if not 1 <= page_size <= _MAX_ADMIN_PAGE:
+            raise AdminQueryError(f"pageSize must be between 1 and {_MAX_ADMIN_PAGE}")
+        if date_from and date_to and date_from > date_to:
+            raise AdminQueryError("from must be on or before to")
+        result = self._repo.list_admin(
+            status=status,
+            purpose=purpose,
+            user_id=(user_id or "").strip() or None,
+            created_from=_ist_midnight(date_from) if date_from else None,
+            created_before=_ist_midnight(date_to + timedelta(days=1)) if date_to else None,
+            page=page,
+            page_size=page_size,
+        )
+        return {
+            "items": [self._admin_view(p) for p in result.items],
+            "total": result.total,
+            "page": result.page,
+            "pageSize": result.page_size,
+        }
+
+    def admin_get(self, payment_id: str) -> dict:
+        payment = self._repo.get(payment_id)
+        if payment is None:
+            raise PaymentNotFoundError("No such payment")
+        view = self._admin_view(payment)
+        view["events"] = [
+            {"source": e.source, "receivedAt": _iso(e.received_at)}
+            for e in self._repo.list_event_summaries(payment_id)
+        ]
+        return view
+
+    def _admin_view(self, payment: Payment) -> dict:
+        view = self._get_response(payment)
+        view.update(
+            {
+                "userId": payment.user_id,
+                "failureCode": payment.failure_code,
+                "capturedAt": _iso(payment.captured_at),
+                "createdAt": _iso(payment.created_at),
+                "updatedAt": _iso(payment.updated_at),
+            }
+        )
+        return view
+
     # --- FR-5: reconciliation sweep ---
 
     def reconcile_once(self) -> list[str]:
@@ -432,3 +501,12 @@ def _new_payment_id() -> str:
 
 def _as_aware_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _ist_midnight(day: date) -> datetime:
+    """Start of `day` in IST, as an aware UTC datetime (stored times are UTC)."""
+    return datetime.combine(day, time(0), _IST).astimezone(UTC)
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
