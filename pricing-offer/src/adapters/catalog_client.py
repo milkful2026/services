@@ -11,6 +11,7 @@ Catalog Service schema changes it needs, don't exist in this build).
 """
 
 import logging
+from decimal import Decimal, InvalidOperation
 
 import requests
 from requests.exceptions import RequestException
@@ -21,6 +22,7 @@ from domain.exceptions import (
     ProductPricingUnknownError,
     ServiceUnavailableError,
 )
+from domain.models import CatalogProduct
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +44,11 @@ class HttpCatalogClient:
         self._max_retries = max_retries
         self._backoff_base_seconds = backoff_base_seconds
 
-    def get_price(self, product_id: str, correlation_id: str = "") -> float:
+    def get_product(self, product_id: str, correlation_id: str = "") -> CatalogProduct:
         url = f"{self._base_url}/products/{product_id}"
         headers = {"x-correlation-id": correlation_id}
 
-        def _attempt() -> float:
+        def _attempt() -> CatalogProduct:
             try:
                 response = requests.get(url, timeout=self._timeout_seconds, headers=headers)
             except RequestException as exc:
@@ -54,7 +56,7 @@ class HttpCatalogClient:
 
             if response.status_code == 200:
                 try:
-                    return float(response.json()["data"]["price"])
+                    return _parse_product(response.json()["data"], product_id)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise CatalogIntegrationError(
                         "Catalog Service returned a 200 with no usable price",
@@ -75,7 +77,7 @@ class HttpCatalogClient:
 
         def _on_attempt_failure(exc: Exception, attempt: int) -> None:
             logger.error(
-                "catalog_client.get_price request failed",
+                "catalog_client.get_product request failed",
                 extra={
                     "correlationId": correlation_id,
                     "productId": product_id,
@@ -96,3 +98,20 @@ class HttpCatalogClient:
             raise ServiceUnavailableError(
                 "Catalog Service unreachable", details={"cause": str(exc)}
             ) from exc
+
+
+def _parse_product(data: dict, product_id: str) -> CatalogProduct:
+    """`price` is mandatory; `hsnCode`/`taxRate` may be null on a product
+    nobody has classified yet (MA-158 FR-1 decides what that means)."""
+    raw_rate = data.get("taxRate")
+    try:
+        tax_rate = None if raw_rate is None else Decimal(str(raw_rate))
+    except InvalidOperation:
+        tax_rate = None
+    hsn_code = data.get("hsnCode") or None
+    return CatalogProduct(
+        price=float(data["price"]),
+        name=str(data.get("name") or product_id),
+        hsn_code=hsn_code.strip() if isinstance(hsn_code, str) else None,
+        tax_rate=tax_rate,
+    )

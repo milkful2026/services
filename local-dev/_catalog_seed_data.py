@@ -116,3 +116,17 @@ PRODUCTS = [
         "is_organic": True,
     },
 ]
+
+# MA-158 (MA-38) — GST classification for every seeded product, so local
+# quotes and invoices carry a real HSN code and rate instead of Pricing's
+# fallback. LOCAL-DEV PLACEHOLDERS: Finance confirms production HSN codes and
+# rates, which are entered through the admin portal (MA-157), not here.
+_TAX_BY_CATEGORY = {
+    "milk": ("0401", 0),  # fresh milk — nil-rated
+    "curd": ("0403", 5),
+    "paneer": ("0406", 5),
+    "ghee": ("0405", 5),
+    "veggies": ("0709", 0),  # fresh vegetables — nil-rated
+}
+for _product in PRODUCTS:
+    _product["hsn_code"], _product["tax_rate"] = _TAX_BY_CATEGORY[_product["category_id"]]

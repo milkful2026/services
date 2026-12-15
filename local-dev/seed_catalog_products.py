@@ -38,12 +38,13 @@ def main() -> None:
                     """
                     INSERT INTO products (
                         id, category_id, name, description, unit, price_b2c,
-                        tag, subscription_eligible, is_veg, is_organic
+                        tag, subscription_eligible, is_veg, is_organic,
+                        hsn_code, tax_rate
                     )
                     VALUES (
                         %(id)s, %(category_id)s, %(name)s, %(description)s, %(unit)s,
                         %(price_b2c)s, %(tag)s, %(subscription_eligible)s, %(is_veg)s,
-                        %(is_organic)s
+                        %(is_organic)s, %(hsn_code)s, %(tax_rate)s
                     )
                     ON CONFLICT (id) DO UPDATE SET
                         category_id = EXCLUDED.category_id,
@@ -54,7 +55,9 @@ def main() -> None:
                         tag = EXCLUDED.tag,
                         subscription_eligible = EXCLUDED.subscription_eligible,
                         is_veg = EXCLUDED.is_veg,
-                        is_organic = EXCLUDED.is_organic
+                        is_organic = EXCLUDED.is_organic,
+                        hsn_code = EXCLUDED.hsn_code,
+                        tax_rate = EXCLUDED.tax_rate
                     """,
                     product,
                 )

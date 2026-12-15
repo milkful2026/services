@@ -56,3 +56,12 @@ class CatalogIntegrationError(PricingError):
 
     error_code = "CATALOG_INTEGRATION_ERROR"
     http_status = 502
+
+
+class ProductTaxDataMissingError(PricingError):
+    """MA-158 FR-1 — a product has no usable `hsnCode`/`taxRate` in Catalog
+    while `PRICING_REQUIRE_TAX_DATA` is on. Quoting it would put a wrong or
+    unclassified tax line on a GST invoice, so the whole quote is refused."""
+
+    error_code = "PRODUCT_TAX_DATA_MISSING"
+    http_status = 422

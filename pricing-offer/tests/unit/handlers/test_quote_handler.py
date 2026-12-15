@@ -1,12 +1,15 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from decimal import Decimal
+
 from domain.exceptions import (
     InvalidRequestError,
     ProductPricingUnknownError,
+    ProductTaxDataMissingError,
     ServiceUnavailableError,
 )
-from domain.models import Frequency, Quote, QuoteLineItem
+from domain.models import FeeLine, Frequency, Quote, QuoteLine, QuoteLineItem, SupplyType
 from handlers.app import app
 from handlers.dependencies import get_pricing_service
 
@@ -25,12 +28,39 @@ class FakePricingService:
 
 
 _QUOTE = Quote(
-    base_price=68.0,
-    tax_amount=3.4,
+    base_price=45.0,
+    tax_amount=2.25,
     tax_rate=5.0,
     delivery_fee=20.0,
-    net_payable=91.4,
+    net_payable=67.25,
     monthly_estimate=None,
+    net_payable_paise=6725,
+    supply_type=SupplyType.INTRA_STATE,
+    place_of_supply_state="Karnataka",
+    lines=[
+        QuoteLine(
+            product_id="set-curd",
+            product_name="Fresh Curd",
+            hsn_code="0403",
+            quantity=1,
+            unit_price_paise=4500,
+            discount_paise=0,
+            taxable_paise=4500,
+            tax_rate=Decimal("5"),
+            cgst_paise=112,
+            sgst_paise=113,
+            igst_paise=0,
+        )
+    ],
+    fee_line=FeeLine(
+        sac_code="996813",
+        gross_paise=2000,
+        taxable_paise=1695,
+        tax_rate=Decimal("18"),
+        cgst_paise=152,
+        sgst_paise=153,
+        igst_paise=0,
+    ),
 )
 
 
@@ -65,14 +95,42 @@ def test_quote_success_returns_the_serialized_quote(client):
     body = response.json()
     assert body["status"] == "success"
     assert body["data"] == {
-        "basePrice": 68.0,
-        "taxAmount": 3.4,
+        "basePrice": 45.0,
+        "taxAmount": 2.25,
         "taxRate": 5.0,
         "deliveryFee": 20.0,
-        "netPayable": 91.4,
+        "netPayable": 67.25,
         "monthlyEstimate": None,
         "discountAmount": None,
         "appliedOfferId": None,
+        "netPayablePaise": 6725,
+        "supplyType": "INTRA_STATE",
+        "placeOfSupplyState": "Karnataka",
+        "lines": [
+            {
+                "productId": "set-curd",
+                "productName": "Fresh Curd",
+                "hsnCode": "0403",
+                "quantity": 1,
+                "unitPricePaise": 4500,
+                "discountPaise": 0,
+                "taxablePaise": 4500,
+                "taxRatePercent": 5.0,
+                "cgstPaise": 112,
+                "sgstPaise": 113,
+                "igstPaise": 0,
+                "totalPaise": 4725,
+            }
+        ],
+        "deliveryFeeLine": {
+            "sacCode": "996813",
+            "grossPaise": 2000,
+            "taxablePaise": 1695,
+            "taxRatePercent": 18.0,
+            "cgstPaise": 152,
+            "sgstPaise": 153,
+            "igstPaise": 0,
+        },
     }
     items, delivery_state, correlation_id = service.quote_calls[0]
     assert items == [
@@ -194,6 +252,25 @@ def test_quote_service_unavailable_maps_to_503(client):
 
     assert response.status_code == 503
     assert response.json()["data"]["errorCode"] == "SERVICE_UNAVAILABLE"
+
+
+def test_quote_missing_tax_data_maps_to_422(client):
+    _override(
+        FakePricingService(
+            error=ProductTaxDataMissingError("no tax data", details={"productId": "mystery"})
+        )
+    )
+
+    response = client.post(
+        "/pricing/quote",
+        json={
+            "items": [{"productId": "mystery", "quantity": 1, "frequency": "ONE_TIME"}],
+            "deliveryState": "Karnataka",
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["data"]["errorCode"] == "PRODUCT_TAX_DATA_MISSING"
 
 
 def test_healthz_ok(client):
