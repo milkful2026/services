@@ -101,3 +101,22 @@ class AdminForbiddenError(InventoryError):
 
     error_code = "FORBIDDEN"
     http_status = 403
+
+
+# --- MA-164 (offline sale stock movements) ---------------------------------
+
+
+class IdempotencyConflictError(InventoryError):
+    """FR-4: the same (orderRef, revision) was sent again with different
+    lines. Always a caller bug — Order never changes a revision's lines."""
+
+    error_code = "IDEMPOTENCY_CONFLICT"
+    http_status = 409
+
+
+class LaterRevisionExistsError(InventoryError):
+    """FR-3: only the latest applied revision of an offline sale can be
+    reversed."""
+
+    error_code = "LATER_REVISION_EXISTS"
+    http_status = 409

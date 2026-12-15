@@ -11,6 +11,8 @@ from shared.handlers.dto import error_envelope, success_envelope  # noqa: F401
 
 from domain.models import (
     AuditLogEntry,
+    OfflineMovementResult,
+    OfflineReversalResult,
     Page,
     Reservation,
     ServiceabilityResult,
@@ -145,3 +147,44 @@ def serialize_page(page: Page, item_serializer) -> dict[str, Any]:
 
 def _iso(value) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+# --- MA-164 offline sale movements -----------------------------------------
+
+
+class OfflineMovementRequest(BaseModel):
+    # Untyped on purpose: the service validates and answers 400
+    # VALIDATION_ERROR with details.reason, not FastAPI's 422.
+    kind: Any = None
+    actorAdminId: Any = None  # noqa: N815
+    lines: Any = None
+
+
+class OfflineReversalRequest(BaseModel):
+    actorAdminId: Any = None  # noqa: N815
+
+
+def serialize_offline_movement(result: OfflineMovementResult) -> dict[str, Any]:
+    return {
+        "orderRef": result.order_ref,
+        "revision": result.revision,
+        "replayed": result.replayed,
+        "lines": [
+            {
+                "productId": line.product_id,
+                "delta": line.delta,
+                "onHandAfter": line.on_hand_after,
+                "availableAfter": line.available_after,
+            }
+            for line in result.lines
+        ],
+    }
+
+
+def serialize_offline_reversal(result: OfflineReversalResult) -> dict[str, Any]:
+    return {
+        "orderRef": result.order_ref,
+        "revision": result.revision,
+        "reversed": result.reversed,
+        "clamped": result.clamped,
+    }

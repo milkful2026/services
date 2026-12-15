@@ -77,6 +77,15 @@ class Stock:
             return 0
         return self.on_hand - self.reserved
 
+    @property
+    def offline_available(self) -> int:
+        """What an offline sale may take (MA-164 FR-1.3, decision D12):
+        `on_hand - reserved`, ignoring the selling switch. The switch
+        controls app selling, not the stock physically in the depot, so a
+        switched-off product can still be sold offline. Every other reader
+        keeps using `available`."""
+        return self.on_hand - self.reserved
+
 
 @dataclass
 class StockBatch:
@@ -141,3 +150,32 @@ class Page:
     total: int
     page: int
     page_size: int
+
+
+@dataclass
+class OfflineMovementLine:
+    """One product's change in an offline-sale movement (MA-164).
+    `delta` < 0 takes stock out; > 0 returns it."""
+
+    product_id: str
+    delta: int
+    on_hand_after: int = 0
+    available_after: int = 0
+
+
+@dataclass
+class OfflineMovementResult:
+    order_ref: str
+    revision: int
+    replayed: bool
+    lines: list[OfflineMovementLine]
+
+
+@dataclass
+class OfflineReversalResult:
+    order_ref: str
+    revision: int
+    reversed: bool
+    # [{"productId": ..., "shortfall": n}] — see MA-164 FR-3.
+    clamped: list[dict]
+    product_ids: list[str]

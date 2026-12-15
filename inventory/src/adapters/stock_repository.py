@@ -30,10 +30,12 @@ defines), flagged in the impl-plan PR description, not silently assumed.
 
 from __future__ import annotations
 
+import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     Column,
     Date,
@@ -45,6 +47,7 @@ from sqlalchemy import (
     Table,
     Text,
     func,
+    or_,
     select,
 )
 from sqlalchemy import true as sa_true
@@ -53,14 +56,20 @@ from sqlalchemy.exc import IntegrityError
 
 from domain.exceptions import (
     AvailableFloorViolationError,
+    IdempotencyConflictError,
     InsufficientStockError,
+    LaterRevisionExistsError,
     OnHandFloorViolationError,
     ProductNotFoundError,
     ReservationNotFoundError,
     ServiceUnavailableError,
+    ValidationError,
 )
 from domain.models import (
     AuditLogEntry,
+    OfflineMovementLine,
+    OfflineMovementResult,
+    OfflineReversalResult,
     Page,
     Reservation,
     ReservationStatus,
@@ -70,6 +79,12 @@ from domain.models import (
     StockSummary,
 )
 from shared.adapters.db_operation import SqlAlchemyOperationMixin
+
+logger = logging.getLogger(__name__)
+
+# Fixed offset, same as order/src/domain/cutoff.py: India has no DST, and
+# a fixed offset needs no tz database (absent on Windows dev machines).
+_IST = timezone(timedelta(hours=5, minutes=30))
 
 metadata = MetaData()
 
@@ -127,6 +142,28 @@ inventory_audit_log_table = Table(
     Column("reason", Text, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
+
+
+# migrations/0005_offline_sale_movements.sql (MA-164). JSON here (JSONB in
+# Postgres) so the same Table runs on the SQLite test double.
+offline_sale_movements_table = Table(
+    "offline_sale_movements",
+    metadata,
+    Column("order_ref", String(64), primary_key=True),
+    Column("revision", Integer, primary_key=True),
+    Column("kind", String(8), nullable=False),
+    Column("actor_admin_id", String(64), nullable=False),
+    Column("lines", JSON, nullable=False),
+    Column("request_hash", String(64), nullable=False),
+    Column("applied_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("reversed_at", DateTime(timezone=True), nullable=True),
+)
+
+_OFFLINE_REASON_PREFIX = {
+    "SALE": "offline_sale",
+    "EDIT": "offline_sale_edit",
+    "CANCEL": "offline_sale_cancel",
+}
 
 
 def create_schema(engine: Engine) -> None:
@@ -706,6 +743,389 @@ class SqlAlchemyStockRepository(SqlAlchemyOperationMixin):
         ).one()
         return _row_to_audit_entry(row)
 
+    # --- MA-164: offline sale stock movements --------------------------
+
+    def apply_offline_movement(
+        self,
+        order_ref: str,
+        revision: int,
+        kind: str,
+        actor_admin_id: str,
+        lines: list[tuple[str, int]],
+        request_hash: str,
+    ) -> OfflineMovementResult:
+        """FR-1/FR-2/FR-4/FR-5 in one transaction: every line or none.
+        Stock rows are locked in ascending product_id order (the same order
+        every multi-product path here uses), so two movements sharing
+        products can't deadlock."""
+        with self._db_operation("apply_offline_movement", "Failed to move stock"):
+            with self._engine.begin() as conn:
+                existing = conn.execute(
+                    select(offline_sale_movements_table)
+                    .where(
+                        offline_sale_movements_table.c.order_ref == order_ref,
+                        offline_sale_movements_table.c.revision == revision,
+                    )
+                    .with_for_update()
+                ).fetchone()
+                if existing is not None and existing.reversed_at is None:
+                    if existing.request_hash != request_hash:
+                        raise IdempotencyConflictError(
+                            "This revision was already applied with different lines",
+                            {"orderRef": order_ref, "revision": revision},
+                        )
+                    return _replayed_result(conn, order_ref, revision, existing.lines)
+
+                product_ids = sorted(pid for pid, _ in lines)
+                stocks = self._lock_stocks(conn, product_ids)
+                deltas = dict(lines)
+
+                short_lines = []
+                for pid in product_ids:
+                    delta = deltas[pid]
+                    stock = stocks.get(pid)
+                    if delta < 0:
+                        available = stock.offline_available if stock is not None else 0
+                        if -delta > available:
+                            short_lines.append(
+                                {"productId": pid, "requested": -delta,
+                                 "available": max(available, 0)}
+                            )
+                    elif stock is None:
+                        raise ValidationError(
+                            f"Unknown product {pid!r}",
+                            {"reason": "UNKNOWN_PRODUCT", "productId": pid},
+                        )
+                if short_lines:
+                    raise InsufficientStockError(
+                        f"Not enough stock for {len(short_lines)} "
+                        f"product{'s' if len(short_lines) != 1 else ''}",
+                        {"shortLines": short_lines},
+                    )
+
+                history = self._applied_movements(conn, order_ref, exclude_revision=revision)
+                for pid in product_ids:
+                    delta = deltas[pid]
+                    if delta > 0:
+                        taken = -sum(
+                            line["delta"]
+                            for movement in history
+                            for line in movement
+                            if line["productId"] == pid
+                        )
+                        if delta > taken:
+                            raise ValidationError(
+                                f"Can't return {delta} of {pid!r}: this sale took {taken}",
+                                {"reason": "RETURN_EXCEEDS_TAKEN", "productId": pid,
+                                 "requested": delta, "taken": max(taken, 0)},
+                            )
+
+                reason_prefix = _OFFLINE_REASON_PREFIX[kind]
+                reason = (
+                    f"{reason_prefix}: {order_ref}"
+                    if kind != "EDIT"
+                    else f"{reason_prefix}: {order_ref} r{revision}"
+                )
+                stored_lines = []
+                result_lines = []
+                for pid in product_ids:
+                    delta = deltas[pid]
+                    stock = stocks[pid]
+                    if delta < 0:
+                        batches = self._draw_batches(conn, pid, -delta, order_ref)
+                    else:
+                        batches = self._return_batches(conn, pid, delta, history, order_ref)
+                    new_on_hand = stock.on_hand + delta
+                    conn.execute(
+                        stock_table.update()
+                        .where(stock_table.c.product_id == pid)
+                        .values(on_hand=new_on_hand, updated_at=func.now())
+                    )
+                    self._insert_audit_row(
+                        conn,
+                        product_id=pid,
+                        admin_id=actor_admin_id,
+                        previous_quantity=stock.on_hand,
+                        new_quantity=new_on_hand,
+                        adjustment=delta,
+                        reason=reason,
+                    )
+                    stored_lines.append({"productId": pid, "delta": delta, "batches": batches})
+                    result_lines.append(
+                        OfflineMovementLine(
+                            product_id=pid,
+                            delta=delta,
+                            on_hand_after=new_on_hand,
+                            available_after=new_on_hand - stock.reserved,
+                        )
+                    )
+
+                values = {
+                    "kind": kind,
+                    "actor_admin_id": actor_admin_id,
+                    "lines": stored_lines,
+                    "request_hash": request_hash,
+                    "applied_at": datetime.now(UTC),
+                    "reversed_at": None,
+                }
+                if existing is None:
+                    conn.execute(
+                        offline_sale_movements_table.insert().values(
+                            order_ref=order_ref, revision=revision, **values
+                        )
+                    )
+                else:
+                    # A reversed revision applied again (FR-3, last point).
+                    conn.execute(
+                        offline_sale_movements_table.update()
+                        .where(
+                            offline_sale_movements_table.c.order_ref == order_ref,
+                            offline_sale_movements_table.c.revision == revision,
+                        )
+                        .values(**values)
+                    )
+                return OfflineMovementResult(
+                    order_ref=order_ref, revision=revision, replayed=False, lines=result_lines
+                )
+
+    def reverse_offline_movement(
+        self, order_ref: str, revision: int, actor_admin_id: str
+    ) -> OfflineReversalResult:
+        """FR-3: undoes exactly what the stored movement did, batch by
+        batch. Idempotent. A return being taken back out again clamps at
+        offline-available 0 rather than failing (see MA-164 FR-3)."""
+        with self._db_operation("reverse_offline_movement", "Failed to reverse stock movement"):
+            with self._engine.begin() as conn:
+                row = conn.execute(
+                    select(offline_sale_movements_table)
+                    .where(
+                        offline_sale_movements_table.c.order_ref == order_ref,
+                        offline_sale_movements_table.c.revision == revision,
+                    )
+                    .with_for_update()
+                ).fetchone()
+                if row is None or row.reversed_at is not None:
+                    return OfflineReversalResult(
+                        order_ref=order_ref, revision=revision, reversed=False,
+                        clamped=[], product_ids=[],
+                    )
+                later = conn.execute(
+                    select(offline_sale_movements_table.c.revision).where(
+                        offline_sale_movements_table.c.order_ref == order_ref,
+                        offline_sale_movements_table.c.revision > revision,
+                        offline_sale_movements_table.c.reversed_at.is_(None),
+                    )
+                ).fetchone()
+                if later is not None:
+                    raise LaterRevisionExistsError(
+                        "Only the latest revision of a sale can be reversed",
+                        {"orderRef": order_ref, "revision": revision,
+                         "laterRevision": later.revision},
+                    )
+
+                lines = list(row.lines)
+                product_ids = sorted(line["productId"] for line in lines)
+                stocks = self._lock_stocks(conn, product_ids)
+                clamped = []
+                for line in sorted(lines, key=lambda item: item["productId"]):
+                    pid = line["productId"]
+                    stock = stocks.get(pid)
+                    if stock is None:
+                        continue
+                    undo = -line["delta"]  # what the reversal does to on_hand
+                    if undo < 0 and -undo > max(stock.offline_available, 0):
+                        shortfall = -undo - max(stock.offline_available, 0)
+                        clamped.append({"productId": pid, "shortfall": shortfall})
+                        logger.warning(
+                            "offline_reversal_clamped order_ref=%s revision=%s product_id=%s "
+                            "shortfall=%s correlation_id=%s",
+                            order_ref, revision, pid, shortfall, self._correlation_id,
+                        )
+                        undo = -max(stock.offline_available, 0)
+                    self._undo_batches(conn, line["batches"], undo)
+                    new_on_hand = stock.on_hand + undo
+                    conn.execute(
+                        stock_table.update()
+                        .where(stock_table.c.product_id == pid)
+                        .values(on_hand=new_on_hand, updated_at=func.now())
+                    )
+                    self._insert_audit_row(
+                        conn,
+                        product_id=pid,
+                        admin_id=actor_admin_id,
+                        previous_quantity=stock.on_hand,
+                        new_quantity=new_on_hand,
+                        adjustment=undo,
+                        reason=f"offline_sale_reversal: {order_ref} r{revision}",
+                    )
+                conn.execute(
+                    offline_sale_movements_table.update()
+                    .where(
+                        offline_sale_movements_table.c.order_ref == order_ref,
+                        offline_sale_movements_table.c.revision == revision,
+                    )
+                    .values(reversed_at=datetime.now(UTC))
+                )
+                return OfflineReversalResult(
+                    order_ref=order_ref, revision=revision, reversed=True,
+                    clamped=clamped, product_ids=product_ids,
+                )
+
+    def _lock_stocks(self, conn, product_ids: list[str]) -> dict[str, Stock]:
+        stocks: dict[str, Stock] = {}
+        for pid in sorted(product_ids):
+            row = conn.execute(
+                select(stock_table).where(stock_table.c.product_id == pid).with_for_update()
+            ).fetchone()
+            if row is not None:
+                stocks[pid] = _row_to_stock(row)
+        return stocks
+
+    def _applied_movements(self, conn, order_ref: str, exclude_revision: int) -> list[list[dict]]:
+        """Lines of every applied (not reversed) revision of this sale,
+        oldest revision first."""
+        rows = conn.execute(
+            select(offline_sale_movements_table.c.lines)
+            .where(
+                offline_sale_movements_table.c.order_ref == order_ref,
+                offline_sale_movements_table.c.revision != exclude_revision,
+                offline_sale_movements_table.c.reversed_at.is_(None),
+            )
+            .order_by(offline_sale_movements_table.c.revision)
+        ).fetchall()
+        return [list(r.lines) for r in rows]
+
+    def _draw_batches(self, conn, product_id: str, quantity: int, order_ref: str) -> list[dict]:
+        """FR-2.1: oldest expiry first, then oldest received, among batches
+        available now (IST). Any part no batch covers is recorded with
+        batchId null (on_hand/batch drift from admin adjustments)."""
+        today = datetime.now(_IST).date()
+        batch_rows = conn.execute(
+            select(stock_batches_table)
+            .where(
+                stock_batches_table.c.product_id == product_id,
+                stock_batches_table.c.quantity > 0,
+                or_(
+                    stock_batches_table.c.available_from.is_(None),
+                    stock_batches_table.c.available_from <= today,
+                ),
+            )
+            .order_by(stock_batches_table.c.expiry_date, stock_batches_table.c.received_at)
+        ).fetchall()
+        remaining = quantity
+        drawn = []
+        for batch_row in batch_rows:
+            if remaining <= 0:
+                break
+            draw = min(remaining, int(batch_row.quantity))
+            conn.execute(
+                stock_batches_table.update()
+                .where(stock_batches_table.c.id == batch_row.id)
+                .values(quantity=int(batch_row.quantity) - draw)
+            )
+            drawn.append({"batchId": batch_row.id, "quantity": -draw})
+            remaining -= draw
+        if remaining > 0:
+            logger.warning(
+                "offline_draw_unbatched order_ref=%s product_id=%s quantity=%s correlation_id=%s",
+                order_ref, product_id, remaining, self._correlation_id,
+            )
+            drawn.append({"batchId": None, "quantity": -remaining})
+        return drawn
+
+    def _return_batches(
+        self, conn, product_id: str, quantity: int, history: list[list[dict]], order_ref: str
+    ) -> list[dict]:
+        """FR-2.2: back into the batches this sale drew from, most recently
+        drawn first, never more than it took from each. Whatever can't be
+        placed that way goes to the product's newest batch."""
+        net_out: dict[str | None, int] = {}
+        draw_order: list[str | None] = []
+        for movement in history:
+            for line in movement:
+                if line["productId"] != product_id:
+                    continue
+                for entry in line["batches"]:
+                    batch_id = entry["batchId"]
+                    net_out[batch_id] = net_out.get(batch_id, 0) - entry["quantity"]
+                    if entry["quantity"] < 0:
+                        if batch_id in draw_order:
+                            draw_order.remove(batch_id)
+                        draw_order.append(batch_id)
+
+        remaining = quantity
+        placed = []
+        for batch_id in reversed(draw_order):
+            if remaining <= 0 or batch_id is None:
+                continue
+            room = net_out.get(batch_id, 0)
+            if room <= 0:
+                continue
+            put = min(remaining, room)
+            batch_row = conn.execute(
+                select(stock_batches_table).where(stock_batches_table.c.id == batch_id)
+            ).fetchone()
+            if batch_row is None:
+                continue
+            conn.execute(
+                stock_batches_table.update()
+                .where(stock_batches_table.c.id == batch_id)
+                .values(quantity=int(batch_row.quantity) + put)
+            )
+            placed.append({"batchId": batch_id, "quantity": put})
+            remaining -= put
+
+        if remaining > 0:
+            newest = conn.execute(
+                select(stock_batches_table)
+                .where(stock_batches_table.c.product_id == product_id)
+                .order_by(stock_batches_table.c.received_at.desc())
+                .limit(1)
+            ).fetchone()
+            unbatched_out = net_out.get(None, 0)
+            if newest is not None:
+                conn.execute(
+                    stock_batches_table.update()
+                    .where(stock_batches_table.c.id == newest.id)
+                    .values(quantity=int(newest.quantity) + remaining)
+                )
+                placed.append({"batchId": newest.id, "quantity": remaining})
+            else:
+                placed.append({"batchId": None, "quantity": remaining})
+            if remaining > unbatched_out:
+                # Only the drift part (drawn with batchId null) is expected
+                # to land here; anything more means batch draws were lost.
+                logger.warning(
+                    "offline_return_unplaced order_ref=%s product_id=%s quantity=%s "
+                    "correlation_id=%s",
+                    order_ref, product_id, remaining, self._correlation_id,
+                )
+        return placed
+
+    def _undo_batches(self, conn, batches: list[dict], undo: int) -> None:
+        """Reverses a stored movement's batch entries. `undo` is the signed
+        on_hand change the reversal makes; when a clamp shortened it, only
+        that much is undone, in recorded order."""
+        budget = abs(undo)
+        for entry in batches:
+            if budget <= 0:
+                break
+            amount = min(abs(entry["quantity"]), budget)
+            budget -= amount
+            if entry["batchId"] is None:
+                continue
+            batch_row = conn.execute(
+                select(stock_batches_table).where(stock_batches_table.c.id == entry["batchId"])
+            ).fetchone()
+            if batch_row is None:
+                continue
+            change = amount if entry["quantity"] < 0 else -amount
+            conn.execute(
+                stock_batches_table.update()
+                .where(stock_batches_table.c.id == entry["batchId"])
+                .values(quantity=max(int(batch_row.quantity) + change, 0))
+            )
+
     # --- MA-150 FR-2/FR-3/FR-4: admin reads -----------------------------
 
     def get_batches(self, product_id: str) -> list[StockBatch]:
@@ -881,3 +1301,23 @@ def _row_to_audit_entry(row) -> AuditLogEntry:
         reason=row.reason,
         created_at=row.created_at,
     )
+
+
+def _replayed_result(conn, order_ref: str, revision: int, stored_lines) -> OfflineMovementResult:
+    """FR-4 replay: the stored lines with current stock figures; nothing
+    moves."""
+    lines = []
+    for line in sorted(stored_lines, key=lambda item: item["productId"]):
+        row = conn.execute(
+            select(stock_table).where(stock_table.c.product_id == line["productId"])
+        ).fetchone()
+        stock = _row_to_stock(row) if row is not None else None
+        lines.append(
+            OfflineMovementLine(
+                product_id=line["productId"],
+                delta=int(line["delta"]),
+                on_hand_after=stock.on_hand if stock else 0,
+                available_after=stock.offline_available if stock else 0,
+            )
+        )
+    return OfflineMovementResult(order_ref=order_ref, revision=revision, replayed=True, lines=lines)
