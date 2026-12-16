@@ -66,6 +66,7 @@ import handlers.admin_auth.login_handler as admin_login_handler  # noqa: E402
 import handlers.admin_auth.verify_2fa_handler as admin_verify_2fa_handler  # noqa: E402
 import handlers.admin_authorizer_handler as admin_authorizer_handler  # noqa: E402
 import handlers.admin_directory_handler as admin_directory_handler  # noqa: E402
+import handlers.internal_admin_directory_handler as internal_admin_directory_handler  # noqa: E402
 import handlers.admin_me_access_handler as admin_me_access_handler  # noqa: E402
 import handlers.admin_roles.create_handler as admin_role_create_handler  # noqa: E402
 import handlers.admin_roles.delete_handler as admin_role_delete_handler  # noqa: E402
@@ -150,6 +151,9 @@ ROUTES.update(
         ("GET", "/v1/admin/me/access"): (admin_me_access_handler.handler, admin_authorizer_handler.handler),
         # Admin ids -> names, for "Modified By" columns.
         ("GET", "/v1/admin/directory"): (admin_directory_handler.handler, admin_authorizer_handler.handler),
+        # MA-165 FR-4: internal (IAM-only in AWS; unauthenticated locally, like
+        # User Service's internal routes) — the Order Service calls it.
+        ("GET", "/v1/internal/admin-directory"): internal_admin_directory_handler.handler,
         ("GET", "/v1/admin/roles"): (admin_role_list_handler.handler, admin_authorizer_handler.handler),
         ("POST", "/v1/admin/roles"): (admin_role_create_handler.handler, admin_authorizer_handler.handler),
         ("PATCH", "/v1/admin/roles/{id}"): (admin_role_update_handler.handler, admin_authorizer_handler.handler),

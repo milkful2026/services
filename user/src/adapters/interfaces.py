@@ -98,6 +98,12 @@ class UserRepositoryPort(Protocol):
         """Customers by Cognito sub; unknown subs are skipped."""
         ...
 
+    def search_customers(
+        self, search: str, account_type: str | None, status: str | None, limit: int
+    ) -> list[CustomerAccount]:
+        """MA-165 FR-1 — customers whose name or mobile contains `search`."""
+        ...
+
     def find_customer_id_by_mobile(self, mobile: str) -> str | None:
         """The id of the customer already registered with this mobile
         number, any status, or None."""

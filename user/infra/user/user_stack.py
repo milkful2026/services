@@ -218,6 +218,13 @@ class UserStack(Stack):
             handler="handlers.internal_address_state_handler.handler",
             **common_lambda_kwargs,
         )
+        # MA-165 FR-3 — Order checks an offline sale's customer.
+        internal_account_fn = lambda_.Function(
+            self,
+            "InternalAccountFunction",
+            handler="handlers.internal_account_handler.handler",
+            **common_lambda_kwargs,
+        )
 
         # MA-139 — admin customer-status endpoints (spec §4 FR-1..FR-6).
         admin_customers_list_fn = lambda_.Function(
@@ -300,6 +307,7 @@ class UserStack(Stack):
             outbox_publisher_fn,
             get_me_fn,
             address_state_fn,
+            internal_account_fn,
             *admin_customer_fns,
             *profile_fns.values(),
         ):
@@ -321,6 +329,7 @@ class UserStack(Stack):
             admin_customers_lookup_fn=admin_customers_lookup_fn,
             admin_authorizer_fn_arn=admin_authorizer_fn_arn,
             profile_fns=profile_fns,
+            internal_account_fn=internal_account_fn,
         )
         self._grant_internal_callers(http_api, internal_caller_role_arns)
         self._build_outbox_scheduler(outbox_publisher_fn)
@@ -423,6 +432,7 @@ class UserStack(Stack):
         admin_customers_lookup_fn: lambda_.Function,
         admin_authorizer_fn_arn: str,
         profile_fns: dict[str, lambda_.Function],
+        internal_account_fn: lambda_.Function,
     ) -> apigwv2.HttpApi:
         issuer = f"https://cognito-idp.{self.region}.amazonaws.com/{self._cognito_user_pool_id}"
         authorizer = apigwv2_authorizers.HttpJwtAuthorizer(
@@ -474,6 +484,15 @@ class UserStack(Stack):
             methods=[apigwv2.HttpMethod.GET],
             integration=apigwv2_integrations.HttpLambdaIntegration(
                 "InternalAddressStateIntegration", address_state_fn
+            ),
+            authorizer=apigwv2_authorizers.HttpIamAuthorizer(),
+        )
+        # MA-165 FR-3: same IAM-only posture as address-state above.
+        http_api.add_routes(
+            path="/v1/internal/users/account",
+            methods=[apigwv2.HttpMethod.GET],
+            integration=apigwv2_integrations.HttpLambdaIntegration(
+                "InternalAccountIntegration", internal_account_fn
             ),
             authorizer=apigwv2_authorizers.HttpIamAuthorizer(),
         )
@@ -576,6 +595,13 @@ class UserStack(Stack):
             f"{http_api.http_api_id}/*/GET/v1/internal/users/address-state"
         )
         self.internal_address_state_route_arn = route_arn
+        # MA-165 FR-3 — granted to the same internal callers (Order's task
+        # role is listed in internal_caller_role_arns at deploy time).
+        account_route_arn = (
+            f"arn:{self.partition}:execute-api:{self.region}:{self.account}:"
+            f"{http_api.http_api_id}/*/GET/v1/internal/users/account"
+        )
+        self.internal_account_route_arn = account_route_arn
         CfnOutput(
             self,
             "InternalAddressStateRouteArn",
@@ -601,7 +627,10 @@ class UserStack(Stack):
                 self, f"InternalCallerRole{i}", arn, mutable=True
             )
             caller_role.add_to_principal_policy(
-                iam.PolicyStatement(actions=["execute-api:Invoke"], resources=[route_arn])
+                iam.PolicyStatement(
+                    actions=["execute-api:Invoke"],
+                    resources=[route_arn, account_route_arn],
+                )
             )
 
     def _build_outbox_scheduler(self, outbox_publisher_fn: lambda_.Function) -> None:

@@ -35,6 +35,7 @@ load_env_file(Path(os.environ.get("ENV_LOCAL_PATH", str(_SERVICE_DIR / ".env.loc
 
 import handlers.delivery_slots_handler as delivery_slots_handler  # noqa: E402
 import handlers.get_me_handler as get_me_handler  # noqa: E402
+import handlers.internal_account_handler as internal_account_handler  # noqa: E402
 import handlers.internal_address_state_handler as internal_address_state_handler  # noqa: E402
 import handlers.my_profile.add_address_handler as add_address_handler  # noqa: E402
 import handlers.my_profile.delete_address_handler as delete_address_handler  # noqa: E402
@@ -55,6 +56,7 @@ ROUTES = {
     ("DELETE", "/users/me/addresses/{id}"): delete_address_handler.handler,
     ("POST", "/users/me/addresses/{id}/default"): set_default_address_handler.handler,
     ("GET", "/v1/internal/users/address-state"): internal_address_state_handler.handler,
+    ("GET", "/v1/internal/users/account"): internal_account_handler.handler,
 }
 
 # --- MA-139 Admin Customer Status --------------------------------------
