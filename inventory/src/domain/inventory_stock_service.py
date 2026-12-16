@@ -25,13 +25,18 @@ gate).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 from datetime import UTC, date, datetime
 
 from adapters.interfaces import StockEventPublisherPort, StockRepositoryPort
 from domain.exceptions import ValidationError
 from domain.models import (
     AuditLogEntry,
+    OfflineMovementResult,
+    OfflineReversalResult,
     Page,
     Reservation,
     Stock,
@@ -43,6 +48,11 @@ from domain.models import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TTL_SECONDS = 900  # 15 min, MA-118 §12 Q1's assumed default
+
+# MA-164 §6 request rules.
+_ORDER_REF = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_OFFLINE_KINDS = ("SALE", "EDIT", "CANCEL")
+_MAX_OFFLINE_LINES = 50
 
 
 class InventoryStockService:
@@ -190,6 +200,47 @@ class InventoryStockService:
         self._publish_after_change(product_id, available_delta=quantity)
         return batch, stock, audit_entry
 
+    # --- MA-164: offline sale stock movements ----------------------------
+
+    def apply_offline_movement(
+        self, order_ref: str, revision, kind, actor_admin_id, lines
+    ) -> OfflineMovementResult:
+        """Validates the request (MA-164 §6), applies it all-or-nothing,
+        then publishes StockChanged per product (FR-6)."""
+        parsed = _validate_offline_request(order_ref, revision, kind, actor_admin_id, lines)
+        request_hash = _offline_request_hash(kind, parsed)
+        result = self._repository.apply_offline_movement(
+            order_ref, revision, kind, actor_admin_id, parsed, request_hash
+        )
+        logger.info(
+            "offline_movement order_ref=%s revision=%s kind=%s lines=%s outcome=%s",
+            order_ref, revision, kind, len(parsed), "replayed" if result.replayed else "applied",
+        )
+        for line in result.lines:
+            delta = 0 if result.replayed else line.delta
+            self._publish_after_change(line.product_id, available_delta=delta, offline=True)
+        return result
+
+    def reverse_offline_movement(
+        self, order_ref: str, revision, actor_admin_id
+    ) -> OfflineReversalResult:
+        if not isinstance(order_ref, str) or not _ORDER_REF.match(order_ref):
+            raise ValidationError("orderRef must be 1-64 letters, digits, - or _")
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+            raise ValidationError("revision must be an integer of at least 1")
+        if not isinstance(actor_admin_id, str) or not 1 <= len(actor_admin_id) <= 64:
+            raise ValidationError("actorAdminId is required (at most 64 characters)")
+        result = self._repository.reverse_offline_movement(order_ref, revision, actor_admin_id)
+        logger.info(
+            "offline_movement_reversal order_ref=%s revision=%s reversed=%s clamped=%s",
+            order_ref, revision, result.reversed, len(result.clamped),
+        )
+        for product_id in result.product_ids:
+            # Direction varies per product and a reversal never lowers stock
+            # below what the original state was, so no LowStock check.
+            self._publish_after_change(product_id, available_delta=0)
+        return result
+
     # --- MA-150 FR-2/FR-3/FR-4: admin reads -------------------------------
 
     def get_batches(self, product_id: str) -> list[StockBatch]:
@@ -219,7 +270,9 @@ class InventoryStockService:
         stock, next_batch = loaded
         return _summarize(stock, next_batch)
 
-    def _publish_after_change(self, product_id: str, available_delta: int) -> None:
+    def _publish_after_change(
+        self, product_id: str, available_delta: int, offline: bool = False
+    ) -> None:
         """Publishes StockChanged (always) and LowStock (only on a
         downward crossing of `low_stock_threshold`) for the product's
         *current* state, computing the pre-change `available` via simple
@@ -235,6 +288,11 @@ class InventoryStockService:
         stock, next_batch = loaded
         summary = _summarize(stock, next_batch)
         self._event_publisher.publish_stock_changed(summary)
+
+        if offline and not stock.selling_enabled:
+            # MA-164 FR-6 / D12: the published `available` stays 0 while
+            # selling is off, so an offline sale must not look like a drop.
+            available_delta = 0
 
         previous_available = summary.available - available_delta
         if (
@@ -269,3 +327,49 @@ def _summarize(stock: Stock, next_batch) -> StockSummary:
         available_from=available_from,
         selling_enabled=stock.selling_enabled,
     )
+
+
+def _validate_offline_request(order_ref, revision, kind, actor_admin_id, lines) -> list[tuple[str, int]]:
+    def invalid(message: str, reason: str) -> ValidationError:
+        return ValidationError(message, {"reason": reason})
+
+    if not isinstance(order_ref, str) or not _ORDER_REF.match(order_ref):
+        raise invalid("orderRef must be 1-64 letters, digits, - or _", "INVALID_ORDER_REF")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        raise invalid("revision must be an integer of at least 1", "INVALID_REVISION")
+    if kind not in _OFFLINE_KINDS:
+        raise invalid("kind must be SALE, EDIT or CANCEL", "INVALID_KIND")
+    if (kind == "SALE") != (revision == 1):
+        raise invalid("Revision 1 is always SALE, and SALE is always revision 1",
+                      "KIND_REVISION_MISMATCH")
+    if not isinstance(actor_admin_id, str) or not 1 <= len(actor_admin_id) <= 64:
+        raise invalid("actorAdminId is required (at most 64 characters)", "INVALID_ACTOR")
+    if not isinstance(lines, list) or not lines:
+        raise invalid("lines must have at least one line", "NO_LINES")
+    if len(lines) > _MAX_OFFLINE_LINES:
+        raise invalid(f"At most {_MAX_OFFLINE_LINES} lines", "TOO_MANY_LINES")
+    parsed: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for line in lines:
+        if not isinstance(line, dict):
+            raise invalid("Each line needs productId and delta", "INVALID_LINE")
+        product_id, delta = line.get("productId"), line.get("delta")
+        if not isinstance(product_id, str) or not 1 <= len(product_id) <= 64:
+            raise invalid("Each line needs a productId", "INVALID_LINE")
+        if not isinstance(delta, int) or isinstance(delta, bool):
+            raise invalid("delta must be a whole number", "INVALID_LINE")
+        if delta == 0:
+            raise invalid(f"delta for {product_id!r} can't be 0", "ZERO_DELTA")
+        if product_id in seen:
+            raise invalid(f"{product_id!r} appears more than once", "DUPLICATE_PRODUCT")
+        seen.add(product_id)
+        parsed.append((product_id, delta))
+    return parsed
+
+
+def _offline_request_hash(kind: str, lines: list[tuple[str, int]]) -> str:
+    canonical = json.dumps(
+        {"kind": kind, "lines": sorted([pid, delta] for pid, delta in lines)},
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

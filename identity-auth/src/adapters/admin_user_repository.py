@@ -548,6 +548,63 @@ class SqlAlchemyAdminUserRepository:
             raise ExternalServiceUnavailableError("Failed to look up admin names") from exc
         return {row.id: row.name for row in rows}
 
+    def list_active_names(self, limit: int) -> list[tuple[str, str]]:
+        """MA-165 FR-5: (id, name) of every Active admin, sorted by name,
+        at most `limit` rows. Names only, like get_names_by_ids."""
+
+        def _attempt():
+            with self._engine.connect() as conn:
+                return conn.execute(
+                    select(admin_user_table.c.id, admin_user_table.c.name)
+                    .where(admin_user_table.c.status == AdminStatus.ACTIVE.value)
+                    .order_by(admin_user_table.c.name, admin_user_table.c.id)
+                    .limit(limit)
+                ).fetchall()
+
+        try:
+            rows = call_with_retry(
+                _attempt,
+                max_retries=_MAX_RETRIES,
+                backoff_base_seconds=_BACKOFF_BASE_SECONDS,
+                retryable_exceptions=(SQLAlchemyError,),
+            )
+        except SQLAlchemyError as exc:
+            logger.error(
+                "admin_user_repository.list_active_names failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to list admin names") from exc
+        return [(row.id, row.name) for row in rows]
+
+    def get_directory_entries(self, admin_ids: list[str]) -> list[tuple[str, str, str]]:
+        """MA-165 FR-4: (id, name, status) for the ids that exist — for the
+        Order Service's internal check that a "sold by" admin is Active."""
+        if not admin_ids:
+            return []
+
+        def _attempt():
+            with self._engine.connect() as conn:
+                return conn.execute(
+                    select(
+                        admin_user_table.c.id, admin_user_table.c.name, admin_user_table.c.status
+                    ).where(admin_user_table.c.id.in_(admin_ids))
+                ).fetchall()
+
+        try:
+            rows = call_with_retry(
+                _attempt,
+                max_retries=_MAX_RETRIES,
+                backoff_base_seconds=_BACKOFF_BASE_SECONDS,
+                retryable_exceptions=(SQLAlchemyError,),
+            )
+        except SQLAlchemyError as exc:
+            logger.error(
+                "admin_user_repository.get_directory_entries failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to look up admins") from exc
+        return [(row.id, row.name, row.status) for row in rows]
+
     def count_active_super_admins(self) -> int:
         def _attempt():
             with self._engine.connect() as conn:

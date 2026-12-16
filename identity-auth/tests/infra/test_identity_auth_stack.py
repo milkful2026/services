@@ -3,6 +3,7 @@ bootstrap, no Docker. The stack deliberately avoids Vpc.from_lookup and
 Docker-bundled PythonFunction so this can run fully offline (see the
 stack module's docstring)."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -118,6 +119,7 @@ def test_no_stray_handler_lambdas_beyond_consumer_and_admin(template):
         "handlers.admin_authorizer_handler.handler",
         "handlers.admin_me_access_handler.handler",
         "handlers.admin_directory_handler.handler",
+        "handlers.internal_admin_directory_handler.handler",
         "handlers.admin_roles.list_handler.handler",
         "handlers.admin_roles.create_handler.handler",
         "handlers.admin_roles.update_handler.handler",
@@ -211,7 +213,37 @@ def test_no_stray_routes_beyond_consumer_and_admin(template):
         "PATCH /v1/admin/roles/{id}",
         "DELETE /v1/admin/roles/{id}",
     }
-    assert found_keys == consumer_route_keys | admin_route_keys
+    internal_route_keys = {"GET /v1/internal/admin-directory"}  # MA-165
+    assert found_keys == consumer_route_keys | admin_route_keys | internal_route_keys
+
+
+def test_internal_admin_directory_route_is_iam_only(template):
+    routes = template.find_resources("AWS::ApiGatewayV2::Route")
+    props = next(
+        v["Properties"]
+        for v in routes.values()
+        if v["Properties"]["RouteKey"] == "GET /v1/internal/admin-directory"
+    )
+    assert props["AuthorizationType"] == "AWS_IAM"
+    assert props.get("AuthorizerId") is None
+
+
+def test_internal_caller_role_is_granted_invoke_on_admin_directory():
+    app = cdk.App()
+    stack = IdentityAuthStack(
+        app,
+        "MilkfulIdentityAuthStackWithCaller",
+        internal_caller_role_arns=("arn:aws:iam::123456789012:role/OrderTaskRole",),
+    )
+    policies = Template.from_stack(stack).find_resources("AWS::IAM::Policy")
+    statements = [
+        stmt
+        for props in policies.values()
+        for stmt in props["Properties"]["PolicyDocument"]["Statement"]
+        if stmt.get("Action") == "execute-api:Invoke"
+    ]
+    assert len(statements) == 1
+    assert "v1/internal/admin-directory" in json.dumps(statements[0]["Resource"])
 
 
 def test_logout_authorizer_is_a_cognito_user_pool_authorizer(template):

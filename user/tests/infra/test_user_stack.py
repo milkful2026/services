@@ -41,6 +41,7 @@ def test_lambdas_exist_for_each_handler(template):
         "handlers.outbox_publisher_handler.handler",
         "handlers.get_me_handler.handler",
         "handlers.internal_address_state_handler.handler",
+        "handlers.internal_account_handler.handler",  # MA-165
         # MA-139
         "handlers.admin_customers.list_handler.handler",
         "handlers.admin_customers.detail_handler.handler",
@@ -81,11 +82,12 @@ _ADMIN_CUSTOMER_ROUTE_KEYS = {
 
 def test_public_routes_have_jwt_authorizer_attached(template):
     routes = template.find_resources("AWS::ApiGatewayV2::Route")
-    assert len(routes) == 17  # 10 + 5 profile-editing + admin add customer + lookup
+    assert len(routes) == 18  # 10 + 5 profile-editing + admin add customer + lookup + MA-165 internal account
     public_routes = {
         k: v
         for k, v in routes.items()
-        if v["Properties"]["RouteKey"] != "GET /v1/internal/users/address-state"
+        if v["Properties"]["RouteKey"]
+        not in ("GET /v1/internal/users/address-state", "GET /v1/internal/users/account")
         and v["Properties"]["RouteKey"] not in _ADMIN_CUSTOMER_ROUTE_KEYS
     }
     assert len(public_routes) == 8
@@ -198,6 +200,18 @@ def test_internal_caller_role_arn_grants_execute_api_invoke():
     ]
     assert len(matching) == 1
     assert "v1/internal/users/address-state" in json.dumps(matching[0]["Resource"])
+    assert "v1/internal/users/account" in json.dumps(matching[0]["Resource"])
+
+
+def test_internal_account_route_uses_iam_not_jwt(template):
+    # MA-165 FR-3: same posture as address-state.
+    routes = template.find_resources("AWS::ApiGatewayV2::Route")
+    internal_routes = [
+        v for v in routes.values() if v["Properties"]["RouteKey"] == "GET /v1/internal/users/account"
+    ]
+    assert len(internal_routes) == 1
+    assert internal_routes[0]["Properties"]["AuthorizationType"] == "AWS_IAM"
+    assert internal_routes[0]["Properties"].get("AuthorizerId") is None
 
 
 def test_no_internal_caller_role_arns_means_nobody_is_granted(template):

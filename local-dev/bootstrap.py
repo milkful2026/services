@@ -872,6 +872,10 @@ def main() -> None:
             # Subscription's internal create.
             "ORDER_CART_INTERNAL_BASE_URL": CART_HTTP_URL,
             "ORDER_SUBSCRIPTION_INTERNAL_BASE_URL": SUBSCRIPTION_HTTP_URL,
+            # MA-163 offline sales.
+            "ORDER_INVENTORY_INTERNAL_BASE_URL": INVENTORY_HTTP_URL,
+            "ORDER_IDENTITY_INTERNAL_BASE_URL": IDENTITY_AUTH_HTTP_URL,
+            "ORDER_CATALOG_BASE_URL": CATALOG_HTTP_URL,
             # Local dev only — Flutter web's browser-origin CORS block,
             # same reasoning as inventory/catalog/wallet's identical entries.
             "ORDER_CORS_ALLOW_ALL": "true",

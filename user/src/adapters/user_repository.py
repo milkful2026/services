@@ -773,6 +773,43 @@ class SqlAlchemyUserRepository:
             raise ExternalServiceUnavailableError("Failed to look up customers") from exc
         return [_row_to_customer_account(row, last_status_change_at=None) for row in rows]
 
+    def search_customers(
+        self, search: str, account_type: str | None, status: str | None, limit: int
+    ) -> list[CustomerAccount]:
+        """MA-165 FR-1: name or mobile contains `search` (case-insensitive),
+        optionally narrowed by account type and status, sorted by name then
+        mobile. Email is deliberately not searched (the Orders page doesn't
+        get email search). `%`, `_` and `\\` in `search` match literally."""
+        escaped = (
+            search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        like = f"%{escaped}%"
+        conditions = [
+            or_(
+                func.lower(users_table.c.name).like(like, escape="\\"),
+                func.lower(users_table.c.mobile).like(like, escape="\\"),
+            )
+        ]
+        if account_type is not None:
+            conditions.append(users_table.c.account_type == account_type)
+        if status is not None:
+            conditions.append(users_table.c.status == status)
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(users_table)
+                    .where(and_(*conditions))
+                    .order_by(users_table.c.name, users_table.c.mobile)
+                    .limit(limit)
+                ).fetchall()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "user_repository.search_customers failed",
+                extra={"correlationId": self._correlation_id, "error": str(exc)},
+            )
+            raise ExternalServiceUnavailableError("Failed to search customers") from exc
+        return [_row_to_customer_account(row, last_status_change_at=None) for row in rows]
+
     def find_customer_id_by_mobile(self, mobile: str) -> str | None:
         try:
             with self._engine.connect() as conn:

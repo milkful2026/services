@@ -25,7 +25,7 @@ from requests.exceptions import RequestException
 from shared.adapters.retry import call_with_retry
 from shared.adapters.sigv4 import sign_get_request
 
-from domain.exceptions import AddressLookupUnavailableError
+from domain.exceptions import AddressLookupUnavailableError, DependencyUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -107,4 +107,53 @@ class HttpUserClient:
             raise AddressLookupUnavailableError(
                 "User service address-state lookup failed after retries",
                 details={"cause": str(exc)},
+            ) from exc
+
+    def get_account(self, cognito_sub: str) -> dict | None:
+        """MA-163: User's internal account check (MA-165 FR-3),
+        `{cognitoSub, accountType, status, name}`, or None when there is no
+        such customer. SigV4-signed like the address-state call."""
+        url = f"{self._base_url}/v1/internal/users/account"
+        params = {"cognitoSub": cognito_sub}
+
+        def _attempt() -> dict | None:
+            try:
+                auth_headers = sign_get_request(url, params, self._region_name)
+            except Exception as exc:
+                raise _RetryableUserError(f"failed to sign request: {exc}") from exc
+            try:
+                response = requests.get(
+                    url,
+                    params=params,
+                    timeout=self._timeout_seconds,
+                    headers={**auth_headers, "x-request-id": self._correlation_id},
+                )
+            except RequestException as exc:
+                raise _RetryableUserError(str(exc)) from exc
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise _RetryableUserError(f"User service returned HTTP {response.status_code}")
+            try:
+                data = response.json()["data"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise _RetryableUserError(f"malformed 200 body from User service: {exc}") from exc
+            if not isinstance(data, dict):
+                raise _RetryableUserError("malformed 200 body from User service")
+            return data
+
+        try:
+            return call_with_retry(
+                _attempt,
+                max_retries=self._max_retries,
+                backoff_base_seconds=self._backoff_base_seconds,
+                retryable_exceptions=(_RetryableUserError,),
+                on_attempt_failure=lambda exc, attempt: logger.error(
+                    "user_client.get_account request failed",
+                    extra={"correlationId": self._correlation_id, "attempt": attempt, "error": str(exc)},
+                ),
+            )
+        except _RetryableUserError as exc:
+            raise DependencyUnavailableError(
+                "User service is unavailable", {"dependency": "user"}
             ) from exc

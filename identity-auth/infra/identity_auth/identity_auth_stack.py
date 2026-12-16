@@ -95,7 +95,13 @@ _SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "src")
 
 
 class IdentityAuthStack(Stack):
-    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        internal_caller_role_arns: tuple[str, ...] = (),
+        **kwargs,
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         user_pool = self._build_user_pool()
@@ -248,6 +254,13 @@ class IdentityAuthStack(Stack):
             handler="handlers.admin_directory_handler.handler",
             **common_lambda_kwargs,
         )
+        # MA-165 FR-4 — internal (IAM-only) admin lookup for the Order Service.
+        internal_admin_directory_fn = lambda_.Function(
+            self,
+            "InternalAdminDirectoryFunction",
+            handler="handlers.internal_admin_directory_handler.handler",
+            **common_lambda_kwargs,
+        )
         admin_list_roles_fn = lambda_.Function(
             self, "AdminListRolesFunction", handler="handlers.admin_roles.list_handler.handler", **common_lambda_kwargs
         )
@@ -286,6 +299,7 @@ class IdentityAuthStack(Stack):
             admin_reactivate_user_fn,
             admin_me_access_fn,
             admin_directory_fn,
+            internal_admin_directory_fn,
             admin_list_roles_fn,
             admin_create_role_fn,
             admin_update_role_fn,
@@ -325,6 +339,7 @@ class IdentityAuthStack(Stack):
                 "delete_role": admin_delete_role_fn,
             },
         )
+        self._build_internal_routes(http_api, internal_admin_directory_fn, internal_caller_role_arns)
         self._build_waf(http_api)
         self._build_otp_requested_rule(event_bus_name)
 
@@ -468,6 +483,34 @@ class IdentityAuthStack(Stack):
                 methods=[method],
                 integration=apigwv2_integrations.HttpLambdaIntegration(f"{fn.node.id}Integration", fn),
                 authorizer=authorizer,
+            )
+
+    def _build_internal_routes(
+        self,
+        http_api: apigwv2.HttpApi,
+        internal_admin_directory_fn: lambda_.Function,
+        internal_caller_role_arns: tuple[str, ...],
+    ) -> None:
+        """MA-165 FR-4: service-to-service, IAM (SigV4) only — same posture
+        as User Service's internal routes. HttpApi has no resource policy,
+        so callers are granted execute-api:Invoke on their own roles."""
+        http_api.add_routes(
+            path="/v1/internal/admin-directory",
+            methods=[apigwv2.HttpMethod.GET],
+            integration=apigwv2_integrations.HttpLambdaIntegration(
+                "InternalAdminDirectoryIntegration", internal_admin_directory_fn
+            ),
+            authorizer=apigwv2_authorizers.HttpIamAuthorizer(),
+        )
+        route_arn = (
+            f"arn:{self.partition}:execute-api:{self.region}:{self.account}:"
+            f"{http_api.http_api_id}/*/GET/v1/internal/admin-directory"
+        )
+        self.internal_admin_directory_route_arn = route_arn
+        for i, arn in enumerate(internal_caller_role_arns):
+            caller_role = iam.Role.from_role_arn(self, f"InternalCallerRole{i}", arn, mutable=True)
+            caller_role.add_to_principal_policy(
+                iam.PolicyStatement(actions=["execute-api:Invoke"], resources=[route_arn])
             )
 
     def _build_otp_table(self) -> dynamodb.Table:

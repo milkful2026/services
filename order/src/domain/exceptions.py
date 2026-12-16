@@ -289,3 +289,45 @@ class LeaseLostError(OrderError):
 
     error_code = "LEASE_LOST"
     http_status = 409
+
+
+# --- MA-163: offline sales ---------------------------------------------------
+
+
+class InsufficientStockError(OrderError):
+    """Inventory can't cover one or more lines (D8). `details.shortLines`
+    is passed through from MA-164; nothing is stored."""
+
+    error_code = "INSUFFICIENT_STOCK"
+    http_status = 409
+
+
+class RevisionConflictError(OrderError):
+    """The sale changed since the admin loaded it (`expectedRevision`)."""
+
+    error_code = "REVISION_CONFLICT"
+    http_status = 409
+
+
+class OrderCancelledError(OrderError):
+    error_code = "ORDER_CANCELLED"
+    http_status = 409
+
+
+class AlreadyPaidError(OrderError):
+    error_code = "ALREADY_PAID"
+    http_status = 409
+
+
+class NotSettledCreditError(OrderError):
+    """Mark-unpaid only undoes a Credit sale that was marked paid."""
+
+    error_code = "NOT_SETTLED_CREDIT"
+    http_status = 409
+
+
+class UseOfflineCancelError(OrderError):
+    """The wallet-refunding admin cancel was called on an offline sale."""
+
+    error_code = "USE_OFFLINE_CANCEL"
+    http_status = 409

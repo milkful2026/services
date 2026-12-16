@@ -13,6 +13,7 @@ from handlers.dto import error_envelope
 from handlers.health import consumer_health
 from handlers.internal_serviceability_check_handler import router as internal_router
 from handlers.inventory_handler import router as inventory_router
+from handlers.offline_sale_handler import router as offline_sale_router
 from handlers.local_admin_auth import LocalAdminAuthMiddleware
 from handlers.serviceability_check_handler import router as public_router
 
@@ -21,6 +22,7 @@ app.include_router(public_router)
 app.include_router(internal_router)
 app.include_router(inventory_router)
 app.include_router(admin_inventory_router)
+app.include_router(offline_sale_router)
 
 # Read directly from os.environ, not config.env.Settings — this runs at
 # import time (app-setup, before any request is handled), and Settings()

@@ -30,6 +30,9 @@ _VALID_STATUSES = {s.value for s in CustomerStatus}
 _BULK_ACTIONS = {"suspend", "deactivate", "reactivate"}
 _SWEEP_ACTOR = "system:suspension-sweep"
 _MAX_LOOKUP = 100
+_ACCOUNT_TYPES = {"B2C", "B2B"}
+_DEFAULT_SEARCH_LIMIT = 20
+_MAX_SEARCH_LIMIT = 25
 
 
 def _validate_status_filter(status: str) -> None:
@@ -105,6 +108,29 @@ class CustomerStatusService:
         if len(subs) > _MAX_LOOKUP:
             raise ValidationError(f"Look up at most {_MAX_LOOKUP} customers at a time")
         return self._user_repository.find_customers_by_subs(subs)
+
+    def search_customers(
+        self, search, account_type: str | None, status: str | None, limit
+    ) -> list[CustomerAccount]:
+        """MA-165 FR-1 — the Orders page's customer picker (offline sales
+        list only Active B2B accounts)."""
+        text = (search or "").strip() if isinstance(search, str) else ""
+        if not 2 <= len(text) <= 50:
+            raise ValidationError("Search needs 2 to 50 characters")
+        if account_type is not None and account_type not in _ACCOUNT_TYPES:
+            raise ValidationError(f"accountType must be one of {sorted(_ACCOUNT_TYPES)}")
+        if status is not None and status not in _VALID_STATUSES:
+            raise ValidationError(f"status must be one of {sorted(_VALID_STATUSES)}")
+        if limit is None:
+            limit = _DEFAULT_SEARCH_LIMIT
+        if not isinstance(limit, int) or not 1 <= limit <= _MAX_SEARCH_LIMIT:
+            raise ValidationError(f"limit must be between 1 and {_MAX_SEARCH_LIMIT}")
+        return self._user_repository.search_customers(text, account_type, status, limit)
+
+    def get_account_by_sub(self, cognito_sub: str) -> CustomerAccount | None:
+        """MA-165 FR-3 — Order checks a sale's customer is Active and B2B."""
+        found = self._user_repository.find_customers_by_subs([cognito_sub])
+        return found[0] if found else None
 
     # --- FR-3: suspend ---
 

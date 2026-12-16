@@ -7,6 +7,8 @@ from datetime import date
 from typing import Protocol
 
 from domain.models import (
+    OfflineMovementResult,
+    OfflineReversalResult,
     AuditLogEntry,
     Page,
     Reservation,
@@ -126,6 +128,26 @@ class StockRepositoryPort(Protocol):
     def get_audit_log(self, product_id: str, page: int, page_size: int) -> Page:
         """MA-150 FR-4 — newest-first. Raises ProductNotFoundError if
         `product_id` is unknown."""
+        ...
+
+    def apply_offline_movement(
+        self,
+        order_ref: str,
+        revision: int,
+        kind: str,
+        actor_admin_id: str,
+        lines: list[tuple[str, int]],
+        request_hash: str,
+    ) -> OfflineMovementResult:
+        """MA-164 FR-1/FR-2/FR-4/FR-5 — all lines or none. Raises
+        InsufficientStockError (details.shortLines), ValidationError
+        (RETURN_EXCEEDS_TAKEN, UNKNOWN_PRODUCT) or IdempotencyConflictError."""
+        ...
+
+    def reverse_offline_movement(
+        self, order_ref: str, revision: int, actor_admin_id: str
+    ) -> OfflineReversalResult:
+        """MA-164 FR-3 — idempotent; raises LaterRevisionExistsError."""
         ...
 
 

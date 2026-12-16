@@ -1,4 +1,5 @@
-"""GET /v1/admin/customers/lookup?subs=a,b,c | ?mobile=98xxxxxxxx — names
+"""GET /v1/admin/customers/lookup?subs=a,b,c | ?mobile=98xxxxxxxx |
+?search=…&accountType=B2B&status=Active&limit=20 (MA-165) — names
 and mobile numbers for the admin portal's Orders and Transactions pages,
 whose records are keyed by the customer's Cognito sub. Open to an admin
 with any of the Customers, Orders or Transactions pages."""
@@ -7,7 +8,7 @@ import logging
 import uuid
 
 from config.env import get_settings
-from domain.exceptions import UserServiceError
+from domain.exceptions import UserServiceError, ValidationError
 from handlers.admin_context import (
     CUSTOMER_ACCOUNTS_PAGE,
     AdminForbiddenError,
@@ -41,8 +42,22 @@ def handler(event: dict, context) -> dict:
         if not _LOOKUP_PAGES & set(caller["pages"]):
             raise AdminForbiddenError("Your roles do not grant access to customer details")
         params = event.get("queryStringParameters") or {}
-        subs = [s.strip() for s in (params.get("subs") or "").split(",") if s.strip()]
-        accounts = deps["service"].lookup_customers(subs, params.get("mobile"))
+        if params.get("search") is not None:
+            # MA-165 FR-1: the offline-sale customer picker.
+            if params.get("subs") or params.get("mobile"):
+                raise ValidationError("search can't be combined with subs or mobile")
+            raw_limit = params.get("limit")
+            if raw_limit is not None and not raw_limit.isdigit():
+                raise ValidationError("limit must be a whole number")
+            accounts = deps["service"].search_customers(
+                params.get("search"),
+                params.get("accountType"),
+                params.get("status"),
+                int(raw_limit) if raw_limit is not None else None,
+            )
+        else:
+            subs = [s.strip() for s in (params.get("subs") or "").split(",") if s.strip()]
+            accounts = deps["service"].lookup_customers(subs, params.get("mobile"))
         return success_response(
             {
                 "items": [
@@ -52,6 +67,7 @@ def handler(event: dict, context) -> dict:
                         "name": a.name,
                         "mobile": a.mobile,
                         "status": a.status,
+                        "accountType": a.account_type,
                     }
                     for a in accounts
                 ]
