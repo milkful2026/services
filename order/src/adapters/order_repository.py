@@ -580,7 +580,7 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
         return self.get(order.id), True
 
     def update_offline(
-        self, order_id: str, change: Callable[[Order], OfflineUpdate]
+        self, order_id: str, change: Callable[[Order], "OfflineUpdate"]
     ) -> Order | None:
         """Runs `change` on the order while its row is locked (FOR UPDATE)
         and applies what it returns, in one transaction. `change` validates
