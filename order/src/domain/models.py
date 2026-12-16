@@ -64,12 +64,40 @@ class OrderSource(StrEnum):
 
     SUBSCRIPTION = "SUBSCRIPTION"
     CHECKOUT = "CHECKOUT"
+    # MA-163: a sale to a B2B customer recorded by an admin. Never charged,
+    # swept, published or shown to the customer.
+    OFFLINE = "OFFLINE"
+
+
+class PaymentMethod(StrEnum):
+    """MA-163 D4 — how an offline sale was paid. CREDIT means not paid yet."""
+
+    CASH = "CASH"
+    UPI = "UPI"
+    BANK_TRANSFER = "BANK_TRANSFER"
+    CHEQUE = "CHEQUE"
+    CREDIT = "CREDIT"
+
+
+# D4: these methods need a payment reference (UPI txn id, bank ref, cheque no).
+REFERENCE_REQUIRED_METHODS = frozenset(
+    {PaymentMethod.UPI, PaymentMethod.BANK_TRANSFER, PaymentMethod.CHEQUE}
+)
+
+
+class PaymentStatus(StrEnum):
+    """MA-163 D13 — offline sales only."""
+
+    PAID = "PAID"
+    UNPAID = "UNPAID"
 
 
 @dataclass
 class OrderItem:
     product_id: str
     quantity: int
+    # MA-163: price per unit before GST, set on OFFLINE lines (MA-159 shares it).
+    unit_price_paise: int | None = None
 
 
 @dataclass
@@ -103,6 +131,22 @@ class Order:
     # Admin cancel (0005_admin_cancel.sql).
     cancelled_by_admin_id: str | None = None
     admin_cancel_note: str | None = None
+    # MA-163 offline sale (0006_offline_sales.sql); NULL for other sources.
+    sold_by_admin_id: str | None = None
+    entered_by_admin_id: str | None = None
+    payment_method: PaymentMethod | None = None
+    payment_reference: str | None = None
+    revision: int | None = None
+    payment_status: PaymentStatus | None = None
+    settled_via: PaymentMethod | None = None
+    settled_reference: str | None = None
+    settled_on: date | None = None
+    settled_by_admin_id: str | None = None
+    settled_at: datetime | None = None
+
+    @property
+    def is_offline(self) -> bool:
+        return self.source == OrderSource.OFFLINE
 
     @property
     def is_customer_cancelled(self) -> bool:
@@ -194,3 +238,20 @@ class AdminOrdersPage:
     total: int
     page: int
     page_size: int
+    # MA-163 FR-10: sum of amount_paise over every matching row; only
+    # computed when the list is filtered by payment status.
+    total_amount_paise: int | None = None
+
+
+@dataclass(frozen=True)
+class OfflineSaleChange:
+    """MA-163: one row of `offline_sale_changes`."""
+
+    order_id: str
+    revision: int
+    action: str  # EDIT | CANCEL | PAID | UNPAID
+    changed_by_admin_id: str
+    reason: str
+    before: dict
+    after: dict
+    changed_at: datetime | None = None

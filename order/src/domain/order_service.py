@@ -60,15 +60,18 @@ from domain.exceptions import (
     OrderUserMismatchError,
     ProductPricingUnknownError,
     RefundExceedsDebitError,
+    UseOfflineCancelError,
     ValidationError,
     WalletUnavailableError,
 )
 from domain.models import (
     CancelReason,
+    OfflineSaleChange,
     Order,
     OrderSource,
     OrdersPage,
     OrderStatus,
+    PaymentStatus,
     RefundState,
 )
 
@@ -355,8 +358,9 @@ class OrderService:
     ) -> bool:
         """FR-2, in order. True for a replay (already cancelled by its
         customer); otherwise raises unless the order may be cancelled now."""
-        if order is None or order.user_id != user_id:
-            # 404, not 403 — don't leak existence to a non-owner.
+        if order is None or order.user_id != user_id or order.is_offline:
+            # 404, not 403 — don't leak existence to a non-owner. MA-163 D9:
+            # an offline sale doesn't exist for the customer.
             raise OrderNotFoundError(f"No order {order_id!r}")
         if order.is_customer_cancelled:
             return True
@@ -460,8 +464,16 @@ class OrderService:
         delivery_to: date | None,
         page: int,
         page_size: int,
+        exclude_source: str | None = None,
+        payment_status: str | None = None,
         now: datetime | None = None,
     ) -> dict:
+        sources = {s.value for s in OrderSource}
+        excluded = [s.strip() for s in (exclude_source or "").split(",") if s.strip()]
+        if any(s not in sources for s in excluded):
+            raise ValidationError(f"excludeSource must list sources from {sorted(sources)}")
+        if payment_status is not None and payment_status not in {s.value for s in PaymentStatus}:
+            raise ValidationError("paymentStatus must be PAID or UNPAID")
         if status is not None and status not in {s.value for s in OrderStatus}:
             raise ValidationError(f"status must be one of {sorted(s.value for s in OrderStatus)}")
         if source is not None and source not in {s.value for s in OrderSource}:
@@ -481,20 +493,28 @@ class OrderService:
             delivery_to=delivery_to,
             page=page,
             page_size=page_size,
+            exclude_sources=excluded or None,
+            payment_status=payment_status,
         )
         now = now or datetime.now(UTC)
-        return {
+        data = {
             "items": [self._serialize_admin(o, now) for o in result.items],
             "total": result.total,
             "page": result.page,
             "pageSize": result.page_size,
         }
+        if result.total_amount_paise is not None:
+            data["totalAmountPaise"] = result.total_amount_paise
+        return data
 
     def admin_get(self, order_id: str, now: datetime | None = None) -> dict:
         order = self._repo.get(order_id)
         if order is None:
             raise OrderNotFoundError(f"No order {order_id!r}")
-        return self._serialize_admin(order, now or datetime.now(UTC))
+        data = self._serialize_admin(order, now or datetime.now(UTC))
+        if order.is_offline:
+            data["offline"] = serialize_offline(order, self._repo.list_offline_changes(order.id))
+        return data
 
     def admin_cancel(
         self,
@@ -544,6 +564,12 @@ class OrderService:
     def _check_admin_cancellable(self, order: Order | None, order_id: str, now: datetime) -> bool:
         if order is None:
             raise OrderNotFoundError(f"No order {order_id!r}")
+        if order.is_offline:
+            # MA-163 FR-6: this path refunds a wallet; an offline sale was
+            # never charged to one and has its own cancel.
+            raise UseOfflineCancelError(
+                "Cancel an offline sale from its own cancel action", {"source": "OFFLINE"}
+            )
         if order.is_admin_cancelled:
             return True
         if order.status != OrderStatus.CONFIRMED:
@@ -578,17 +604,27 @@ class OrderService:
                 "cancelledByAdminId": order.cancelled_by_admin_id,
                 "adminCancelNote": order.admin_cancel_note,
                 "adminCanCancel": (
-                    order.status == OrderStatus.CONFIRMED and _admin_can_still_cancel(order, now)
+                    not order.is_offline
+                    and order.status == OrderStatus.CONFIRMED
+                    and _admin_can_still_cancel(order, now)
                 ),
             }
         )
+        if order.is_offline:
+            data.update(
+                {
+                    "soldByAdminId": order.sold_by_admin_id,
+                    "paymentMethod": order.payment_method.value,
+                    "paymentStatus": order.payment_status.value,
+                }
+            )
         return data
 
     # --- FR-3: read APIs ---
 
     def get(self, order_id: str, user_id: str, now: datetime | None = None) -> dict:
         order = self._repo.get(order_id)
-        if order is None or order.user_id != user_id:
+        if order is None or order.user_id != user_id or order.is_offline:
             # 404, not 403 — don't leak existence to a non-owner.
             raise OrderNotFoundError(f"No order {order_id!r}")
         return _serialize(order, now or datetime.now(UTC), self._cutoff_hour_ist)
@@ -669,6 +705,51 @@ def _order_cancelled_payload(
 
 def _iso(value) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def serialize_offline(order: Order, changes: list[OfflineSaleChange]) -> dict:
+    """MA-163 FR-5: the `offline` object on an offline sale's admin detail."""
+    settlement = None
+    if order.settled_via is not None:
+        settlement = {
+            "receivedVia": order.settled_via.value,
+            "reference": order.settled_reference,
+            "paidOn": _iso(order.settled_on),
+            "settledByAdminId": order.settled_by_admin_id,
+            "settledAt": _iso(order.settled_at),
+        }
+    return {
+        "soldByAdminId": order.sold_by_admin_id,
+        "enteredByAdminId": order.entered_by_admin_id,
+        "paymentMethod": order.payment_method.value,
+        "paymentReference": order.payment_reference,
+        "paymentStatus": order.payment_status.value,
+        "settlement": settlement,
+        "revision": order.revision,
+        "totalBeforeGstPaise": order.amount_paise,
+        "lines": [
+            {
+                "lineNo": n,
+                "productId": item.product_id,
+                "quantity": item.quantity,
+                "unitPricePaise": item.unit_price_paise,
+                "lineTotalPaise": item.quantity * (item.unit_price_paise or 0),
+            }
+            for n, item in enumerate(order.items, start=1)
+        ],
+        "changes": [
+            {
+                "revision": c.revision,
+                "action": c.action,
+                "changedByAdminId": c.changed_by_admin_id,
+                "reason": c.reason,
+                "changedAt": _iso(c.changed_at),
+                "before": c.before,
+                "after": c.after,
+            }
+            for c in changes
+        ],
+    }
 
 
 def _serialize(order: Order, now: datetime, cutoff_hour_ist: int) -> dict:

@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     # Must equal Cart's wallet_minimum_balance (₹500), in paise.
     subscription_min_balance_paise: int = 50_000
 
+    # --- MA-163: offline sales ---
+    # Inventory's internal load balancer (MA-164 movements, unsigned).
+    inventory_internal_base_url: str = "http://localhost:8000"
+    # Identity-auth's API (internal admin directory, SigV4).
+    identity_internal_base_url: str = "http://localhost:8001"
+    # Catalog's public product read.
+    catalog_base_url: str = "http://localhost:8003"
+
     # --- MA-143: reconciliation sweep (FR-7) ---
     sweep_enabled: bool = True
     sweep_interval_seconds: float = 300

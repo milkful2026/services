@@ -11,6 +11,8 @@ compatible with migrations/0001_orders.sql + 0002_checkout.sql +
 import base64
 import json
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from shared.adapters.db_operation import SqlAlchemyOperationMixin
@@ -55,11 +57,14 @@ from domain.models import (
     AdminOrdersPage,
     CancelReason,
     ChargeState,
+    OfflineSaleChange,
     Order,
     OrderItem,
     OrderSource,
     OrdersPage,
     OrderStatus,
+    PaymentMethod,
+    PaymentStatus,
     RefundState,
 )
 
@@ -107,6 +112,18 @@ orders_table = Table(
     # Admin cancel (0005_admin_cancel.sql).
     Column("cancelled_by_admin_id", String(64), nullable=True),
     Column("admin_cancel_note", Text, nullable=True),
+    # MA-163 offline sales (0006_offline_sales.sql).
+    Column("sold_by_admin_id", String(64), nullable=True),
+    Column("entered_by_admin_id", String(64), nullable=True),
+    Column("payment_method", String(16), nullable=True),
+    Column("payment_reference", String(64), nullable=True),
+    Column("revision", Integer, nullable=True),
+    Column("payment_status", String(8), nullable=True),
+    Column("settled_via", String(16), nullable=True),
+    Column("settled_reference", String(64), nullable=True),
+    Column("settled_on", Date, nullable=True),
+    Column("settled_by_admin_id", String(64), nullable=True),
+    Column("settled_at", DateTime(timezone=True), nullable=True),
     UniqueConstraint(
         "subscription_id", "delivery_date", name="uq_orders_subscription_delivery_date"
     ),
@@ -119,9 +136,25 @@ orders_table = Table(
         name="orders_refund_state_check",
     ),
     CheckConstraint(
+        "payment_method IN ('CASH', 'UPI', 'BANK_TRANSFER', 'CHEQUE', 'CREDIT')",
+        name="orders_payment_method_check",
+    ),
+    CheckConstraint("revision >= 1", name="orders_revision_check"),
+    CheckConstraint(
+        "payment_status IN ('PAID', 'UNPAID')", name="orders_payment_status_check"
+    ),
+    CheckConstraint(
+        "settled_via IN ('CASH', 'UPI', 'BANK_TRANSFER', 'CHEQUE')",
+        name="orders_settled_via_check",
+    ),
+    CheckConstraint(
         "(source = 'SUBSCRIPTION' AND subscription_id IS NOT NULL"
         " AND product_id IS NOT NULL AND quantity IS NOT NULL)"
-        " OR (source = 'CHECKOUT' AND checkout_id IS NOT NULL AND subscription_id IS NULL)",
+        " OR (source = 'CHECKOUT' AND checkout_id IS NOT NULL AND subscription_id IS NULL)"
+        " OR (source = 'OFFLINE' AND subscription_id IS NULL AND checkout_id IS NULL"
+        " AND sold_by_admin_id IS NOT NULL AND entered_by_admin_id IS NOT NULL"
+        " AND payment_method IS NOT NULL AND revision IS NOT NULL"
+        " AND payment_status IS NOT NULL)",
         name="orders_source_shape",
     ),
 )
@@ -133,6 +166,26 @@ order_items_table = Table(
     Column("line_no", Integer, primary_key=True),
     Column("product_id", String(64), nullable=False),
     Column("quantity", Integer, nullable=False),
+    # MA-163 (shared with MA-159): price per unit before GST.
+    Column("unit_price_paise", BigInteger, nullable=True),
+    CheckConstraint("unit_price_paise >= 0", name="order_items_unit_price_check"),
+)
+
+# MA-163: every change to an offline sale after it was recorded.
+offline_sale_changes_table = Table(
+    "offline_sale_changes",
+    metadata,
+    Column("order_id", String(64), ForeignKey("orders.id"), primary_key=True),
+    Column("revision", Integer, primary_key=True),
+    Column("action", String(8), nullable=False),
+    Column("changed_by_admin_id", String(64), nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("before", JSONColumn(), nullable=False),
+    Column("after", JSONColumn(), nullable=False),
+    Column("changed_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "action IN ('EDIT', 'CANCEL', 'PAID', 'UNPAID')", name="offline_sale_changes_action"
+    ),
 )
 
 checkouts_table = Table(
@@ -392,6 +445,8 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
         delivery_to: date | None,
         page: int,
         page_size: int,
+        exclude_sources: list[str] | None = None,
+        payment_status: str | None = None,
     ) -> AdminOrdersPage:
         """The admin Orders list: every customer's orders, newest first,
         filtered, one page at a time (offset paging: admins jump to a page,
@@ -401,6 +456,12 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
             conditions.append(orders_table.c.status == status)
         if source:
             conditions.append(orders_table.c.source == source)
+        if exclude_sources:
+            conditions.append(orders_table.c.source.notin_(exclude_sources))
+        if payment_status:
+            # MA-163 FR-10: only offline sales carry a payment status.
+            conditions.append(orders_table.c.source == OrderSource.OFFLINE.value)
+            conditions.append(orders_table.c.payment_status == payment_status)
         if user_id:
             conditions.append(orders_table.c.user_id == user_id)
         if order_id:
@@ -415,6 +476,13 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                 total = conn.execute(
                     select(func.count()).select_from(orders_table).where(*conditions)
                 ).scalar_one()
+                total_amount = None
+                if payment_status:
+                    total_amount = conn.execute(
+                        select(func.coalesce(func.sum(orders_table.c.amount_paise), 0))
+                        .select_from(orders_table)
+                        .where(*conditions)
+                    ).scalar_one()
                 rows = conn.execute(
                     select(orders_table)
                     .where(*conditions)
@@ -428,13 +496,18 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
             total=int(total),
             page=page,
             page_size=page_size,
+            total_amount_paise=int(total_amount) if total_amount is not None else None,
         )
 
     def list_for_user(
         self, user_id: str, subscription_id: str | None, limit: int, before_seq: int | None
     ) -> OrdersPage:
         with self._db_operation("list_for_user", "Failed to load orders"):
-            stmt = select(orders_table).where(orders_table.c.user_id == user_id)
+            stmt = select(orders_table).where(
+                orders_table.c.user_id == user_id,
+                # MA-163 D9: offline sales are shown in the admin portal only.
+                orders_table.c.source != OrderSource.OFFLINE.value,
+            )
             if subscription_id is not None:
                 stmt = stmt.where(orders_table.c.subscription_id == subscription_id)
             if before_seq is not None:
@@ -464,9 +537,116 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
         items: dict[str, list[OrderItem]] = {}
         for row in rows:
             items.setdefault(row.order_id, []).append(
-                OrderItem(product_id=row.product_id, quantity=int(row.quantity))
+                OrderItem(
+                    product_id=row.product_id,
+                    quantity=int(row.quantity),
+                    unit_price_paise=(
+                        int(row.unit_price_paise) if row.unit_price_paise is not None else None
+                    ),
+                )
             )
         return items
+
+    # --- MA-163: offline sales ---
+
+    def record_offline(
+        self, order: Order, apply_stock: Callable[[], None]
+    ) -> tuple[Order, bool]:
+        """Stores a new OFFLINE order, calling `apply_stock` (Inventory) inside
+        the transaction, after the order row is inserted and before it
+        commits. Returns (order, True) when stored, or (the stored order,
+        False) when an order with this id already exists: a replay of the
+        same Idempotency-Key, which never calls `apply_stock`."""
+        _assert_amount(order)
+        existing = self.get(order.id)
+        if existing is not None:
+            return existing, False
+        try:
+            with self._db_operation("record_offline", "Failed to record offline sale"):
+                with self._engine.begin() as conn:
+                    try:
+                        conn.execute(orders_table.insert().values(**_offline_insert_values(order)))
+                    except IntegrityError as exc:
+                        # A concurrent request with the same key committed
+                        # first; its row is returned below.
+                        raise _DuplicateOrderError from exc
+                    apply_stock()
+                    _insert_items(conn, order.id, order.items)
+        except _DuplicateOrderError:
+            stored = self.get(order.id)
+            if stored is None:
+                raise
+            return stored, False
+        return self.get(order.id), True
+
+    def update_offline(
+        self, order_id: str, change: Callable[[Order], OfflineUpdate]
+    ) -> Order | None:
+        """Runs `change` on the order while its row is locked (FOR UPDATE)
+        and applies what it returns, in one transaction. `change` validates
+        and may call Inventory; raising rolls everything back. None when there
+        is no such order."""
+        with self._db_operation("update_offline", "Failed to update offline sale"):
+            with self._engine.begin() as conn:
+                if conn.dialect.name == "postgresql":
+                    # NFR: a row lock held across Inventory's call is bounded.
+                    conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                row = conn.execute(
+                    select(orders_table).where(orders_table.c.id == order_id).with_for_update()
+                ).fetchone()
+                if row is None:
+                    return None
+                order = _row_to_order(row, self._load_items(conn, [row.id]).get(row.id, []))
+                update = change(order)
+                values = dict(update.values)
+                if update.items is not None:
+                    values["amount_paise"] = sum(
+                        i.quantity * (i.unit_price_paise or 0) for i in update.items
+                    )
+                conn.execute(
+                    orders_table.update().where(orders_table.c.id == order_id).values(**values)
+                )
+                if update.items is not None:
+                    conn.execute(
+                        order_items_table.delete().where(order_items_table.c.order_id == order_id)
+                    )
+                    _insert_items(conn, order_id, update.items)
+                c = update.change
+                conn.execute(
+                    offline_sale_changes_table.insert().values(
+                        order_id=order_id,
+                        revision=c.revision,
+                        action=c.action,
+                        changed_by_admin_id=c.changed_by_admin_id,
+                        reason=c.reason,
+                        before=c.before,
+                        after=c.after,
+                        changed_at=(c.changed_at or datetime.now(UTC)).astimezone(UTC),
+                    )
+                )
+        return self.get(order_id)
+
+    def list_offline_changes(self, order_id: str) -> list[OfflineSaleChange]:
+        with self._db_operation("list_offline_changes", "Failed to load sale history"):
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(offline_sale_changes_table)
+                    .where(offline_sale_changes_table.c.order_id == order_id)
+                    .order_by(offline_sale_changes_table.c.revision)
+                ).fetchall()
+        return [
+            OfflineSaleChange(
+                order_id=r.order_id,
+                revision=int(r.revision),
+                action=r.action,
+                changed_by_admin_id=r.changed_by_admin_id,
+                reason=r.reason,
+                before=r.before,
+                after=r.after,
+                changed_at=r.changed_at,
+            )
+            for r in rows
+        ]
 
     # --- MA-136: checkouts ---
 
@@ -1163,6 +1343,61 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
 _LEASE_CLEARED = {"claimed_until": None, "claim_owner": None}
 
 
+@dataclass(frozen=True)
+class OfflineUpdate:
+    """What `update_offline`'s callback asks to write: order column values,
+    the new lines (None keeps them) and the history row."""
+
+    values: dict
+    items: list[OrderItem] | None
+    change: OfflineSaleChange
+
+
+class _DuplicateOrderError(Exception):
+    pass
+
+
+def _assert_amount(order: Order) -> None:
+    """NFR: an offline sale's amount always equals its line totals."""
+    expected = sum(i.quantity * (i.unit_price_paise or 0) for i in order.items)
+    if order.amount_paise != expected:
+        raise ValueError(f"amount_paise {order.amount_paise} != line totals {expected}")
+
+
+def _offline_insert_values(order: Order) -> dict:
+    return {
+        "id": order.id,
+        "user_id": order.user_id,
+        "amount_paise": order.amount_paise,
+        "delivery_date": order.delivery_date,
+        "status": order.status.value,
+        "confirmed_at": order.confirmed_at,
+        "source": OrderSource.OFFLINE.value,
+        "sold_by_admin_id": order.sold_by_admin_id,
+        "entered_by_admin_id": order.entered_by_admin_id,
+        "payment_method": order.payment_method.value,
+        "payment_reference": order.payment_reference,
+        "revision": order.revision,
+        "payment_status": order.payment_status.value,
+    }
+
+
+def _insert_items(conn, order_id: str, items: list[OrderItem]) -> None:
+    conn.execute(
+        order_items_table.insert(),
+        [
+            {
+                "order_id": order_id,
+                "line_no": n,
+                "product_id": item.product_id,
+                "quantity": item.quantity,
+                "unit_price_paise": item.unit_price_paise,
+            }
+            for n, item in enumerate(items, start=1)
+        ],
+    )
+
+
 def new_order_id() -> str:
     return f"ord_{uuid.uuid4().hex}"
 
@@ -1203,6 +1438,17 @@ def _row_to_order(row, items: list[OrderItem] | None = None) -> Order:
         refunded_at=row.refunded_at,
         cancelled_by_admin_id=row.cancelled_by_admin_id,
         admin_cancel_note=row.admin_cancel_note,
+        sold_by_admin_id=row.sold_by_admin_id,
+        entered_by_admin_id=row.entered_by_admin_id,
+        payment_method=PaymentMethod(row.payment_method) if row.payment_method else None,
+        payment_reference=row.payment_reference,
+        revision=int(row.revision) if row.revision is not None else None,
+        payment_status=PaymentStatus(row.payment_status) if row.payment_status else None,
+        settled_via=PaymentMethod(row.settled_via) if row.settled_via else None,
+        settled_reference=row.settled_reference,
+        settled_on=row.settled_on,
+        settled_by_admin_id=row.settled_by_admin_id,
+        settled_at=row.settled_at,
     )
 
 

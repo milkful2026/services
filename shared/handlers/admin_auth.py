@@ -109,6 +109,26 @@ def require_admin_page(page: str) -> Callable[[Request], dict]:
     return dependency
 
 
+SUPER_ADMIN_ROLE = "SuperAdmin"
+
+
+def require_super_admin(page: str) -> Callable[[Request], dict]:
+    """A FastAPI dependency for corrections only a SuperAdmin may make
+    (MA-163 FR-7): the admin must have `page` and the SuperAdmin role.
+    Enforced here, in the service, not only in the portal."""
+    page_check = require_admin_page(page)
+
+    def dependency(request: Request) -> dict:
+        admin = page_check(request)
+        if SUPER_ADMIN_ROLE not in admin["roles"]:
+            raise AdminAccessError(
+                403, "FORBIDDEN", "Only a SuperAdmin can make this change"
+            )
+        return admin
+
+    return dependency
+
+
 async def _admin_access_error_handler(
     request: Request, exc: AdminAccessError
 ) -> JSONResponse:
