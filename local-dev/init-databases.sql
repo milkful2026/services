@@ -9,3 +9,7 @@ CREATE DATABASE milkful_payment;
 CREATE DATABASE milkful_identity_auth;
 CREATE DATABASE milkful_subscription;
 CREATE DATABASE milkful_order;
+
+-- Throwaway database for inventory's Postgres concurrency test; it drops
+-- and recreates its tables every run (the test also creates it if missing).
+CREATE DATABASE milkful_inventory_test;
