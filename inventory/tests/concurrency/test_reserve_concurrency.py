@@ -6,8 +6,9 @@ N-1 succeed and exactly 1 fails with InsufficientStockError, and
 cases (N concurrent commits for the same reservation; N concurrent
 reserves with the same idempotency key).
 
-Runs against REAL Postgres (this repo's local-dev stack — see
-local-dev/docker-compose.yml's `postgres` service), not SQLite: SQLite's
+Runs against REAL Postgres (the local-dev stack's `postgres` server —
+see local-dev/docker-compose.yml — but in its own `milkful_inventory_test`
+database, never the stack's `milkful_inventory`), not SQLite: SQLite's
 `FOR UPDATE` is a documented no-op (see stock_repository.py's module
 docstring), so it cannot verify real lock-contention behavior at all —
 every assertion in this file would trivially pass against SQLite
@@ -28,16 +29,49 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.exc import OperationalError
 
-from adapters.stock_repository import SqlAlchemyStockRepository, create_schema, stock_table
+from adapters.stock_repository import (
+    SqlAlchemyStockRepository,
+    create_schema,
+    metadata,
+    stock_table,
+)
 from domain.exceptions import InsufficientStockError
 
+# A dedicated throwaway database, never the local-dev stack's own
+# `milkful_inventory`: the fixture below drops and recreates every table
+# in it. It is created on first use if missing.
 _POSTGRES_URL = os.environ.get(
     "INVENTORY_TEST_POSTGRES_URL",
-    "postgresql+psycopg2://milkful:milkful@localhost:5432/milkful_inventory",
+    "postgresql+psycopg2://milkful:milkful@localhost:5432/milkful_inventory_test",
 )
+
+
+def _ensure_test_database(url: str) -> None:
+    """Refuse anything but a `*_test` database, then create it if missing.
+
+    Raises OperationalError if the server itself is unreachable."""
+    target = make_url(url)
+    name = target.database or ""
+    if not name.endswith("_test"):
+        pytest.fail(
+            f"INVENTORY_TEST_POSTGRES_URL must name a database ending in '_test' "
+            f"(got {name!r}); this test drops and recreates every table in it."
+        )
+    admin = create_engine(
+        target.set(database="postgres"), isolation_level="AUTOCOMMIT"
+    )
+    try:
+        with admin.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": name}
+            ).scalar()
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{name}"'))
+    finally:
+        admin.dispose()
 
 
 @pytest.fixture(scope="module")
@@ -46,15 +80,17 @@ def pg_engine():
     # hold its own checked-out connection simultaneously without queuing
     # on the pool itself (which would mask, not test, DB-level lock
     # contention).
-    engine = create_engine(_POSTGRES_URL, pool_size=40, max_overflow=20)
     try:
-        with engine.connect():
-            pass
+        _ensure_test_database(_POSTGRES_URL)
     except OperationalError:
         pytest.skip(
             f"Real Postgres not reachable at {_POSTGRES_URL} — start it via "
             "`docker compose up -d postgres` in services/local-dev/ to run this test."
         )
+    engine = create_engine(_POSTGRES_URL, pool_size=40, max_overflow=20)
+    # Fresh schema every run, so it always matches the current models
+    # (create_all alone never alters a table left by an older run).
+    metadata.drop_all(engine)
     create_schema(engine)
     yield engine
     engine.dispose()
