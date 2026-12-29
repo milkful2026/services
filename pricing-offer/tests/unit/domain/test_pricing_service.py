@@ -1,27 +1,33 @@
 import pytest
 
 from domain.exceptions import InvalidRequestError, ProductPricingUnknownError
-from domain.models import Frequency, QuoteLineItem
+from domain.models import Frequency, ProductPricing, QuoteLineItem
 from domain.pricing_service import PricingService
 
 
 class FakeCatalogClient:
-    def __init__(self, prices: dict[str, float] | None = None, error: Exception | None = None):
+    def __init__(
+        self,
+        prices: dict[str, float] | None = None,
+        error: Exception | None = None,
+        tax_rates: dict[str, float] | None = None,
+    ):
         self.prices = prices or {}
+        self.tax_rates = tax_rates or {}
         self.error = error
         self.requested_product_ids: list[str] = []
 
-    def get_price(self, product_id: str, correlation_id: str = "") -> float:
+    def get_product_pricing(self, product_id: str, correlation_id: str = "") -> ProductPricing:
         self.requested_product_ids.append(product_id)
         if self.error is not None:
             raise self.error
-        return self.prices[product_id]
+        return ProductPricing(price=self.prices[product_id], tax_rate=self.tax_rates.get(product_id))
 
 
 def _service(catalog_client=None, tax_rate_percent=5.0, delivery_fee=20.0) -> PricingService:
     return PricingService(
         catalog_client=catalog_client or FakeCatalogClient({"cow-milk": 68.0}),
-        tax_rate_percent=tax_rate_percent,
+        default_tax_rate_percent=tax_rate_percent,
         delivery_fee=delivery_fee,
     )
 
@@ -120,3 +126,45 @@ def test_unknown_product_propagates_product_pricing_unknown():
 
     with pytest.raises(ProductPricingUnknownError):
         service.quote(items, delivery_state="Karnataka")
+
+
+def test_each_line_is_taxed_at_its_products_own_rate():
+    catalog_client = FakeCatalogClient(
+        {"cow-milk": 50.0, "cow-ghee": 450.0}, tax_rates={"cow-milk": 0.0, "cow-ghee": 12.0}
+    )
+    service = _service(catalog_client=catalog_client)
+    items = [
+        QuoteLineItem(product_id="cow-milk", quantity=2, frequency=Frequency.ONE_TIME),
+        QuoteLineItem(product_id="cow-ghee", quantity=1, frequency=Frequency.ONE_TIME),
+    ]
+
+    result = service.quote(items, delivery_state="Karnataka")
+
+    # milk 100 @ 0% = 0; ghee 450 @ 12% = 54; net = 550 + 54 + 20
+    assert result.base_price == 550.0
+    assert result.tax_amount == 54.0
+    assert result.tax_rate == 9.82  # effective: 54 / 550
+    assert result.net_payable == 624.0
+
+
+def test_a_products_own_rate_replaces_the_default():
+    catalog_client = FakeCatalogClient({"cow-ghee": 450.0}, tax_rates={"cow-ghee": 12.0})
+    service = _service(catalog_client=catalog_client)
+    items = [QuoteLineItem(product_id="cow-ghee", quantity=1, frequency=Frequency.ONE_TIME)]
+
+    result = service.quote(items, delivery_state="Karnataka")
+
+    assert result.tax_amount == 54.0
+    assert result.tax_rate == 12.0
+
+
+def test_a_zero_rate_is_honoured_not_replaced_by_the_default():
+    catalog_client = FakeCatalogClient({"cow-milk": 50.0}, tax_rates={"cow-milk": 0.0})
+    service = _service(catalog_client=catalog_client)
+    items = [QuoteLineItem(product_id="cow-milk", quantity=1, frequency=Frequency.ONE_TIME)]
+
+    result = service.quote(items, delivery_state="Karnataka")
+
+    assert result.tax_amount == 0.0
+    assert result.tax_rate == 0.0
+    assert result.net_payable == 70.0

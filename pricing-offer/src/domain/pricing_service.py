@@ -5,10 +5,11 @@
 service's README "Scope" section for the complete list and reasoning.
 The two simplifications that shape this file specifically:
 
-- A single flat [Settings.default_tax_rate_percent][config.env.Settings]
-  applies to every line item, not a real per-product HSN/GST rate (no
-  `CatalogUpdated` event pipeline or Catalog Service schema change exists
-  in this build to source one from).
+- Tax is per line item, at the product's own GST rate as set in the admin
+  portal (Catalog's `taxRate`, read live from `GET /products/{id}`). A
+  product with no rate set falls back to
+  [Settings.default_tax_rate_percent][config.env.Settings]. The delivery
+  fee is not taxed.
 - No CGST/SGST-vs-IGST split — the mobile client's `Quote` model
   (`lib/features/cart/models/quote.dart`) only has one `taxAmount`/
   `taxRate` pair; the split only affects how the *same* total tax is
@@ -28,11 +29,11 @@ class PricingService:
     def __init__(
         self,
         catalog_client: CatalogClientPort,
-        tax_rate_percent: float,
+        default_tax_rate_percent: float,
         delivery_fee: float,
     ) -> None:
         self._catalog_client = catalog_client
-        self._tax_rate_percent = tax_rate_percent
+        self._default_tax_rate_percent = default_tax_rate_percent
         self._delivery_fee = delivery_fee
 
     def quote(
@@ -59,22 +60,38 @@ class PricingService:
         # a single item's latency. ThreadPoolExecutor.map preserves result
         # order to match `items`, regardless of completion order.
         with ThreadPoolExecutor(max_workers=len(items)) as executor:
-            prices = list(
+            pricings = list(
                 executor.map(
-                    lambda item: self._catalog_client.get_price(item.product_id, correlation_id),
+                    lambda item: self._catalog_client.get_product_pricing(
+                        item.product_id, correlation_id
+                    ),
                     items,
                 )
             )
-        base_price = sum(
-            price * item.quantity for price, item in zip(prices, items, strict=True)
-        )
-        tax_amount = round(base_price * self._tax_rate_percent / 100, 2)
+        # Each line is taxed at its own product's rate and rounded to paise
+        # on its own, so the cart total is the sum of what each line's
+        # invoice row would show.
+        line_bases: list[float] = []
+        line_rates: list[float] = []
+        tax_amount = 0.0
+        for pricing, item in zip(pricings, items, strict=True):
+            line_base = pricing.price * item.quantity
+            rate = (
+                pricing.tax_rate
+                if pricing.tax_rate is not None
+                else self._default_tax_rate_percent
+            )
+            line_bases.append(line_base)
+            line_rates.append(rate)
+            tax_amount += round(line_base * rate / 100, 2)
+        base_price = round(sum(line_bases), 2)
+        tax_amount = round(tax_amount, 2)
         net_payable = round(base_price + tax_amount + self._delivery_fee, 2)
 
         return Quote(
-            base_price=round(base_price, 2),
+            base_price=base_price,
             tax_amount=tax_amount,
-            tax_rate=self._tax_rate_percent,
+            tax_rate=_reported_rate(line_rates, base_price, tax_amount),
             delivery_fee=self._delivery_fee,
             net_payable=net_payable,
             monthly_estimate=self._monthly_estimate(items, net_payable),
@@ -93,3 +110,14 @@ class PricingService:
         if frequency == Frequency.ONE_TIME:
             return None
         return round(net_payable * frequency.monthly_occurrences, 2)
+
+
+def _reported_rate(line_rates: list[float], base_price: float, tax_amount: float) -> float:
+    """The single `taxRate` the Quote contract carries: the rate itself when
+    every line shares one, otherwise the effective (blended) rate of the
+    whole cart, so "Tax (x%)" still matches the tax amount shown."""
+    if len(set(line_rates)) == 1:
+        return line_rates[0]
+    if base_price == 0:
+        return 0.0
+    return round(tax_amount / base_price * 100, 2)

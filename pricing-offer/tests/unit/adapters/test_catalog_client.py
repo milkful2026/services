@@ -19,7 +19,7 @@ def _client() -> HttpCatalogClient:
 
 
 @responses.activate
-def test_get_price_returns_the_products_price():
+def test_get_product_pricing_returns_the_products_price():
     responses.add(
         responses.GET,
         "http://catalog.test/products/cow-milk",
@@ -27,13 +27,14 @@ def test_get_price_returns_the_products_price():
         status=200,
     )
 
-    price = _client().get_price("cow-milk")
+    pricing = _client().get_product_pricing("cow-milk")
 
-    assert price == 68.0
+    assert pricing.price == 68.0
+    assert pricing.tax_rate is None, "no taxRate in the body means not set"
 
 
 @responses.activate
-def test_get_price_maps_404_to_product_pricing_unknown():
+def test_get_product_pricing_maps_404_to_product_pricing_unknown():
     responses.add(
         responses.GET,
         "http://catalog.test/products/ghost",
@@ -46,24 +47,24 @@ def test_get_price_maps_404_to_product_pricing_unknown():
     )
 
     with pytest.raises(ProductPricingUnknownError) as exc_info:
-        _client().get_price("ghost")
+        _client().get_product_pricing("ghost")
     assert exc_info.value.details["productId"] == "ghost"
 
 
 @responses.activate
-def test_get_price_retries_then_fails_closed_on_repeated_5xx():
+def test_get_product_pricing_retries_then_fails_closed_on_repeated_5xx():
     responses.add(responses.GET, "http://catalog.test/products/cow-milk", status=500)
     responses.add(responses.GET, "http://catalog.test/products/cow-milk", status=500)
 
     with pytest.raises(ServiceUnavailableError):
-        _client().get_price("cow-milk")
+        _client().get_product_pricing("cow-milk")
 
     # max_retries=1 -> exactly 2 attempts total.
     assert len(responses.calls) == 2
 
 
 @responses.activate
-def test_get_price_succeeds_on_retry_after_one_transient_failure():
+def test_get_product_pricing_succeeds_on_retry_after_one_transient_failure():
     responses.add(responses.GET, "http://catalog.test/products/cow-milk", status=500)
     responses.add(
         responses.GET,
@@ -72,14 +73,15 @@ def test_get_price_succeeds_on_retry_after_one_transient_failure():
         status=200,
     )
 
-    price = _client().get_price("cow-milk")
+    pricing = _client().get_product_pricing("cow-milk")
 
-    assert price == 68.0
+    assert pricing.price == 68.0
+    assert pricing.tax_rate is None, "no taxRate in the body means not set"
     assert len(responses.calls) == 2
 
 
 @responses.activate
-def test_get_price_does_not_retry_a_4xx_other_than_404():
+def test_get_product_pricing_does_not_retry_a_4xx_other_than_404():
     responses.add(
         responses.GET,
         "http://catalog.test/products/",
@@ -88,7 +90,7 @@ def test_get_price_does_not_retry_a_4xx_other_than_404():
     )
 
     with pytest.raises(CatalogIntegrationError):
-        _client().get_price("")
+        _client().get_product_pricing("")
 
     # Not retried: a 422 means Catalog rejected this exact request, so
     # retrying it unchanged can't produce a different response.
@@ -96,7 +98,7 @@ def test_get_price_does_not_retry_a_4xx_other_than_404():
 
 
 @responses.activate
-def test_get_price_maps_malformed_200_body_to_catalog_integration_error():
+def test_get_product_pricing_maps_malformed_200_body_to_catalog_integration_error():
     responses.add(
         responses.GET,
         "http://catalog.test/products/cow-milk",
@@ -105,11 +107,11 @@ def test_get_price_maps_malformed_200_body_to_catalog_integration_error():
     )
 
     with pytest.raises(CatalogIntegrationError):
-        _client().get_price("cow-milk")
+        _client().get_product_pricing("cow-milk")
 
 
 @responses.activate
-def test_get_price_sends_the_given_correlation_id():
+def test_get_product_pricing_sends_the_given_correlation_id():
     responses.add(
         responses.GET,
         "http://catalog.test/products/cow-milk",
@@ -117,6 +119,34 @@ def test_get_price_sends_the_given_correlation_id():
         status=200,
     )
 
-    _client().get_price("cow-milk", correlation_id="corr-123")
+    _client().get_product_pricing("cow-milk", correlation_id="corr-123")
 
     assert responses.calls[0].request.headers["x-correlation-id"] == "corr-123"
+
+
+@responses.activate
+def test_get_product_pricing_returns_the_products_tax_rate():
+    responses.add(
+        responses.GET,
+        "http://catalog.test/products/cow-ghee",
+        json={"status": "success", "data": {"id": "cow-ghee", "price": 450, "taxRate": 12}},
+        status=200,
+    )
+
+    pricing = _client().get_product_pricing("cow-ghee")
+
+    assert pricing.tax_rate == 12.0
+
+
+@pytest.mark.parametrize("bad_rate", [-1, 101, "12", True])
+@responses.activate
+def test_get_product_pricing_rejects_an_invalid_tax_rate(bad_rate):
+    responses.add(
+        responses.GET,
+        "http://catalog.test/products/cow-milk",
+        json={"status": "success", "data": {"id": "cow-milk", "price": 50, "taxRate": bad_rate}},
+        status=200,
+    )
+
+    with pytest.raises(CatalogIntegrationError):
+        _client().get_product_pricing("cow-milk")

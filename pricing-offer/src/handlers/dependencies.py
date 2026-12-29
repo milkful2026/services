@@ -18,6 +18,6 @@ def get_pricing_service() -> PricingService:
     )
     return PricingService(
         catalog_client=catalog_client,
-        tax_rate_percent=settings.default_tax_rate_percent,
+        default_tax_rate_percent=settings.default_tax_rate_percent,
         delivery_fee=settings.delivery_fee,
     )

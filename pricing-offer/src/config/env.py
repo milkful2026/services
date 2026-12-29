@@ -17,13 +17,11 @@ class Settings(BaseSettings):
     catalog_base_url: str = "http://localhost:8003"
     catalog_timeout_seconds: float = 5.0
 
-    # Deliberate placeholder — no per-product HSN/GST data exists in this
-    # build (see README's "Scope" section); every line item is taxed at
-    # this single flat rate rather than a real per-product rate resolved
-    # from Catalog. Confirm a real value with the business/finance owner
-    # before this is ever treated as more than a local-dev placeholder —
-    # same caveat MA-122 §11 raised for PRICING_SELLER_STATE (unused here,
-    # see README).
+    # Fallback only: each product's own GST rate comes from Catalog's
+    # `taxRate` (set in the admin portal). This rate applies just to a
+    # product with no rate set. Confirm the right fallback with the
+    # business/finance owner — same caveat MA-122 §11 raised for
+    # PRICING_SELLER_STATE (unused here, see README).
     default_tax_rate_percent: float = 5.0
 
     # Flat per-order delivery fee — MA-122 doesn't specify a real fee

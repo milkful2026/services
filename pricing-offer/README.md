@@ -40,11 +40,11 @@ mobile app yet). Specifically, this build:
   read model — simpler and equally correct for a local-dev service where synchronous latency isn't
   a real concern, at the cost of the spec's own <300ms p99 NFR target (not measured or targeted
   here).
-- **Applies one flat, configurable tax rate** (`PRICING_DEFAULT_TAX_RATE_PERCENT`, default `5.0`)
-  to every line item, not a real per-product HSN/GST rate — no `hsnCode`/`gstRatePercent` data
-  exists anywhere in this platform (confirmed by reading `services/catalog/src/domain/models.py`
-  directly), and sourcing it would mean the Catalog Service schema change + new `CatalogUpdated`
-  publisher this build deliberately doesn't include.
+- **Taxes each line at its product's own GST rate**, read live from Catalog's `taxRate` (set per
+  product in the admin portal) on the same `GET /products/{id}` call that returns the price — no
+  `CatalogUpdated` read model. A product with no rate set falls back to
+  `PRICING_DEFAULT_TAX_RATE_PERCENT` (default `5.0`). The delivery fee isn't taxed. The response's
+  single `taxRate` is that rate when every line shares it, else the cart's effective rate.
 - **Has no CGST/SGST-vs-IGST split.** The mobile client's `Quote` model only carries one
   `taxAmount`/`taxRate` pair — the split only changes how the *same* total tax is divided for GST
   invoice reporting (out of scope — see MA-38, Invoice Generation), not the total itself, so
@@ -77,7 +77,7 @@ required — unlike catalog/user/inventory, this service has no secrets to sourc
 |---|---|---|
 | `PRICING_CATALOG_BASE_URL` | `http://localhost:8003` | Where `GET /products/{id}` is called. |
 | `PRICING_CATALOG_TIMEOUT_SECONDS` | `5.0` | Per-attempt timeout for that call. |
-| `PRICING_DEFAULT_TAX_RATE_PERCENT` | `5.0` | Flat placeholder rate — confirm a real value with the business/finance owner before this is ever more than a local-dev placeholder. |
+| `PRICING_DEFAULT_TAX_RATE_PERCENT` | `5.0` | Fallback rate for a product whose Catalog `taxRate` isn't set — confirm with the business/finance owner. |
 | `PRICING_DELIVERY_FEE` | `20.0` | Flat placeholder delivery fee. |
 | `PRICING_CORS_ALLOW_ALL` | unset | Local-dev only, matches catalog/inventory's own toggle. |
 
