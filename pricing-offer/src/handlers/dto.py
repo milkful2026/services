@@ -23,4 +23,17 @@ def serialize_quote(quote: Quote) -> dict[str, Any]:
         "monthlyEstimate": quote.monthly_estimate,
         "discountAmount": None,
         "appliedOfferId": None,
+        # Per-line breakdown in paise (MA-158 field names). Additive.
+        "lines": [
+            {
+                "productId": line.product_id,
+                "quantity": line.quantity,
+                "unitPricePaise": line.unit_price_paise,
+                "taxablePaise": line.taxable_paise,
+                "taxRatePercent": line.tax_rate_percent,
+                "taxPaise": line.tax_paise,
+                "totalPaise": line.total_paise,
+            }
+            for line in quote.lines
+        ],
     }

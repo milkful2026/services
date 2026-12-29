@@ -21,7 +21,9 @@ class FakeCatalogClient:
         self.requested_product_ids.append(product_id)
         if self.error is not None:
             raise self.error
-        return ProductPricing(price=self.prices[product_id], tax_rate=self.tax_rates.get(product_id))
+        return ProductPricing(
+            price=self.prices[product_id], tax_rate=self.tax_rates.get(product_id)
+        )
 
 
 def _service(catalog_client=None, tax_rate_percent=5.0, delivery_fee=20.0) -> PricingService:
@@ -168,3 +170,25 @@ def test_a_zero_rate_is_honoured_not_replaced_by_the_default():
     assert result.tax_amount == 0.0
     assert result.tax_rate == 0.0
     assert result.net_payable == 70.0
+
+
+def test_quote_carries_a_per_line_breakdown_in_paise():
+    catalog_client = FakeCatalogClient(
+        {"cow-milk": 50.0, "cow-ghee": 450.0}, tax_rates={"cow-milk": 0.0, "cow-ghee": 12.0}
+    )
+    service = _service(catalog_client=catalog_client)
+    items = [
+        QuoteLineItem(product_id="cow-milk", quantity=2, frequency=Frequency.ONE_TIME),
+        QuoteLineItem(product_id="cow-ghee", quantity=1, frequency=Frequency.ONE_TIME),
+    ]
+
+    result = service.quote(items, delivery_state="Karnataka")
+
+    milk, ghee = result.lines
+    assert (milk.product_id, milk.quantity, milk.unit_price_paise) == ("cow-milk", 2, 5000)
+    assert (milk.taxable_paise, milk.tax_paise, milk.total_paise) == (10000, 0, 10000)
+    assert (ghee.taxable_paise, ghee.tax_rate_percent, ghee.tax_paise) == (45000, 12.0, 5400)
+    assert ghee.total_paise == 50400
+    # The lines add up to the cart totals.
+    assert sum(line.taxable_paise for line in result.lines) == round(result.base_price * 100)
+    assert sum(line.tax_paise for line in result.lines) == round(result.tax_amount * 100)

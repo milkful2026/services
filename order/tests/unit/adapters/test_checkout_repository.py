@@ -190,3 +190,20 @@ def test_terminal_status_clears_the_lease(repo):
     repo.update_checkout("chk_1", status=CheckoutStatus.COMPLETED, result={})
     checkout = repo.get_checkout_by_id("chk_1")
     assert checkout.claim_owner is None and checkout.claimed_until is None
+
+
+def test_an_orders_bill_round_trips(repo):
+    bill = {
+        "itemTotalPaise": 5000,
+        "deliveryFeePaise": 200,
+        "taxPaise": 300,
+        "discountPaise": 0,
+        "grandTotalPaise": 5500,
+        "lines": [],
+    }
+    order = _order()
+    order.bill = bill
+    repo.start_checkout(_checkout(order_id="ord_1"), order)
+
+    assert repo.get("ord_1").bill == bill
+    assert repo.list_for_user("user-1", None, 10, None).items[0].bill == bill

@@ -28,6 +28,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from adapters.order_repository import new_order_id
+from domain.bill import build_bill
 from domain.checkout_models import (
     Checkout,
     CheckoutLine,
@@ -431,6 +432,7 @@ class CheckoutService:
         one_time = [line for line in lines if not line.is_subscription]
         has_subscriptions = any(line.is_subscription for line in lines)
         pay_now_paise = 0
+        bill = None
         if one_time:
             try:
                 quote = self._pricing.quote_items(
@@ -453,6 +455,7 @@ class CheckoutService:
                     "Pricing is unavailable", {"cause": "PRICING"}
                 ) from exc
             pay_now_paise = to_paise(quote.net_payable)
+            bill = build_bill(quote, pay_now_paise)
 
         if expected_pay_now_paise is not None and expected_pay_now_paise != pay_now_paise:
             raise PriceChangedError(
@@ -497,6 +500,7 @@ class CheckoutService:
                 source=OrderSource.CHECKOUT,
                 checkout_id=checkout_id,
                 items=[OrderItem(line.product_id, line.quantity) for line in one_time],
+                bill=bill,
             )
         checkout = Checkout(
             id=checkout_id,

@@ -47,6 +47,7 @@ from adapters.interfaces import (
 )
 from adapters.logging_metrics import LoggingMetricsRecorder
 from adapters.order_repository import decode_cursor, new_order_id
+from domain.bill import build_bill
 from domain.cutoff import IST, delivery_cutoff_moment, delivery_cutoff_passed
 from domain.exceptions import (
     CutoffPassedError,
@@ -177,6 +178,7 @@ class OrderService:
                 amount_paise=amount_paise,
                 delivery_date=delivery_date,
                 status=OrderStatus.CREATED,
+                bill=build_bill(quote, amount_paise),
             )
         )
         try:
@@ -777,6 +779,8 @@ def _serialize(order: Order, now: datetime, cutoff_hour_ist: int) -> dict:
         "cancelReason": order.cancel_reason.value if order.cancel_reason else None,
         "cancelledAt": _iso(order.cancelled_at),
         "refundState": order.refund_state.value if order.refund_state else None,
+        # Price breakdown captured at pricing time; null for older orders.
+        "bill": order.bill,
     }
 
 

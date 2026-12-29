@@ -64,3 +64,56 @@ def test_unrecognized_404_error_code_raises_pricing_unavailable():
 
     with pytest.raises(PricingUnavailableError):
         _client().quote("prod-1", 2, "MH")
+
+
+_QUOTE_DATA = {
+    "basePrice": 135.0,
+    "taxAmount": 6.75,
+    "taxRate": 5.0,
+    "deliveryFee": 20.0,
+    "netPayable": 161.75,
+}
+
+
+@responses.activate
+def test_quote_parses_the_per_line_breakdown():
+    line = {
+        "productId": "malai-paneer",
+        "quantity": 1,
+        "unitPricePaise": 9000,
+        "taxablePaise": 9000,
+        "taxRatePercent": 5.0,
+        "taxPaise": 450,
+        "totalPaise": 9450,
+    }
+    responses.add(
+        responses.POST,
+        "http://pricing.test/pricing/quote",
+        json={"data": {**_QUOTE_DATA, "lines": [line]}},
+        status=200,
+    )
+
+    quote = _client().quote_items([("malai-paneer", 1)], "Karnataka")
+
+    [parsed] = quote.lines
+    assert parsed.product_id == "malai-paneer"
+    assert (parsed.unit_price_paise, parsed.tax_paise) == (9000, 450)
+    assert parsed.tax_rate_percent == 5.0
+
+
+@pytest.mark.parametrize(
+    "lines", [None, "nope", [{"productId": "x"}]], ids=["absent", "not-a-list", "incomplete"]
+)
+@responses.activate
+def test_missing_or_malformed_lines_give_an_empty_breakdown_not_an_error(lines):
+    data = dict(_QUOTE_DATA)
+    if lines is not None:
+        data["lines"] = lines
+    responses.add(
+        responses.POST, "http://pricing.test/pricing/quote", json={"data": data}, status=200
+    )
+
+    quote = _client().quote_items([("malai-paneer", 1)], "Karnataka")
+
+    assert quote.lines == []
+    assert quote.net_payable == 161.75
