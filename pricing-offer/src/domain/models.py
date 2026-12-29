@@ -1,7 +1,7 @@
 """Domain models. Plain dataclasses only — no SQLAlchemy/FastAPI/pydantic
 types, matching catalog/inventory's own convention."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -40,6 +40,20 @@ class ProductPricing:
     tax_rate: float | None = None
 
 
+@dataclass(frozen=True)
+class QuoteLine:
+    """One requested line's own breakdown, in paise (field names follow
+    MA-158's `lines`). `taxable_paise` is before tax; `total_paise` after."""
+
+    product_id: str
+    quantity: int
+    unit_price_paise: int
+    taxable_paise: int
+    tax_rate_percent: float
+    tax_paise: int
+    total_paise: int
+
+
 @dataclass
 class Quote:
     """Cart-level totals across every requested line item. `monthly_estimate`
@@ -56,3 +70,5 @@ class Quote:
     delivery_fee: float
     net_payable: float
     monthly_estimate: float | None = None
+    # Per-line breakdown, in request order.
+    lines: list[QuoteLine] = field(default_factory=list)

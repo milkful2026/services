@@ -73,6 +73,7 @@ def test_quote_success_returns_the_serialized_quote(client):
         "monthlyEstimate": None,
         "discountAmount": None,
         "appliedOfferId": None,
+        "lines": [],
     }
     items, delivery_state, correlation_id = service.quote_calls[0]
     assert items == [

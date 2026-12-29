@@ -88,6 +88,8 @@ def test_mixed_cart_charges_once_starts_subscription_and_clears_cart(
     assert persisted.source == OrderSource.CHECKOUT
     assert persisted.checkout_id == result["checkoutId"]
     assert persisted.subscription_id is None
+    assert persisted.bill["grandTotalPaise"] == 5500
+    assert persisted.bill["itemTotalPaise"] == 5000
 
 
 def test_confirmed_outbox_payload_describes_a_checkout_order(checkout_service, repo, cart_client):

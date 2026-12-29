@@ -124,6 +124,8 @@ orders_table = Table(
     Column("settled_on", Date, nullable=True),
     Column("settled_by_admin_id", String(64), nullable=True),
     Column("settled_at", DateTime(timezone=True), nullable=True),
+    # Price breakdown at pricing time (0007_order_bill.sql).
+    Column("bill", JSONColumn(), nullable=True),
     UniqueConstraint(
         "subscription_id", "delivery_date", name="uq_orders_subscription_delivery_date"
     ),
@@ -289,6 +291,7 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                             amount_paise=order.amount_paise,
                             delivery_date=order.delivery_date,
                             status=OrderStatus.CREATED.value,
+                            bill=order.bill,
                         )
                     )
                 return order
@@ -730,6 +733,7 @@ class SqlAlchemyOrderRepository(SqlAlchemyOperationMixin):
                                 status=OrderStatus.CREATED.value,
                                 source=OrderSource.CHECKOUT.value,
                                 checkout_id=checkout.id,
+                                bill=order.bill,
                             )
                         )
                         conn.execute(
@@ -1449,6 +1453,7 @@ def _row_to_order(row, items: list[OrderItem] | None = None) -> Order:
         settled_on=row.settled_on,
         settled_by_admin_id=row.settled_by_admin_id,
         settled_at=row.settled_at,
+        bill=row.bill,
     )
 
 

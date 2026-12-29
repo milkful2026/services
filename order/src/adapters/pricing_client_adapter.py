@@ -17,7 +17,7 @@ from requests.exceptions import RequestException
 from shared.adapters.retry import call_with_retry
 
 from domain.exceptions import PricingUnavailableError, ProductPricingUnknownError
-from domain.models import Quote
+from domain.models import Quote, QuoteLine
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ class HttpPricingClient:
                         monthly_estimate=data.get("monthlyEstimate"),
                         discount_amount=data.get("discountAmount"),
                         applied_offer_id=data.get("appliedOfferId"),
+                        lines=_parse_lines(data.get("lines")),
                     )
                 except (ValueError, KeyError, TypeError) as exc:
                     raise _RetryablePricingError(
@@ -139,3 +140,27 @@ class HttpPricingClient:
             raise PricingUnavailableError(
                 "Pricing quote request failed after retries", details={"cause": str(exc)}
             ) from exc
+
+
+def _parse_lines(raw) -> list[QuoteLine]:
+    """Pricing's per-line breakdown, or [] when it's absent (an older
+    Pricing build) or malformed — the order then just has no line detail;
+    pricing itself is never failed over it."""
+    if not isinstance(raw, list):
+        return []
+    try:
+        return [
+            QuoteLine(
+                product_id=str(line["productId"]),
+                quantity=int(line["quantity"]),
+                unit_price_paise=int(line["unitPricePaise"]),
+                taxable_paise=int(line["taxablePaise"]),
+                tax_rate_percent=float(line["taxRatePercent"]),
+                tax_paise=int(line["taxPaise"]),
+                total_paise=int(line["totalPaise"]),
+            )
+            for line in raw
+        ]
+    except (KeyError, TypeError, ValueError):
+        logger.warning("pricing_client.malformed_lines")
+        return []

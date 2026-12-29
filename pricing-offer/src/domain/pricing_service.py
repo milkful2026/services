@@ -19,10 +19,11 @@ The two simplifications that shape this file specifically:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from decimal import ROUND_HALF_UP, Decimal
 
 from adapters.interfaces import CatalogClientPort
 from domain.exceptions import InvalidRequestError
-from domain.models import Frequency, Quote, QuoteLineItem
+from domain.models import Frequency, Quote, QuoteLine, QuoteLineItem
 
 
 class PricingService:
@@ -73,6 +74,7 @@ class PricingService:
         # invoice row would show.
         line_bases: list[float] = []
         line_rates: list[float] = []
+        lines: list[QuoteLine] = []
         tax_amount = 0.0
         for pricing, item in zip(pricings, items, strict=True):
             line_base = pricing.price * item.quantity
@@ -81,9 +83,23 @@ class PricingService:
                 if pricing.tax_rate is not None
                 else self._default_tax_rate_percent
             )
+            line_tax = round(line_base * rate / 100, 2)
             line_bases.append(line_base)
             line_rates.append(rate)
-            tax_amount += round(line_base * rate / 100, 2)
+            tax_amount += line_tax
+            taxable_paise = _paise(line_base)
+            tax_paise = _paise(line_tax)
+            lines.append(
+                QuoteLine(
+                    product_id=item.product_id,
+                    quantity=item.quantity,
+                    unit_price_paise=_paise(pricing.price),
+                    taxable_paise=taxable_paise,
+                    tax_rate_percent=rate,
+                    tax_paise=tax_paise,
+                    total_paise=taxable_paise + tax_paise,
+                )
+            )
         base_price = round(sum(line_bases), 2)
         tax_amount = round(tax_amount, 2)
         net_payable = round(base_price + tax_amount + self._delivery_fee, 2)
@@ -95,6 +111,7 @@ class PricingService:
             delivery_fee=self._delivery_fee,
             net_payable=net_payable,
             monthly_estimate=self._monthly_estimate(items, net_payable),
+            lines=lines,
         )
 
     def _monthly_estimate(self, items: list[QuoteLineItem], net_payable: float) -> float | None:
@@ -121,3 +138,9 @@ def _reported_rate(line_rates: list[float], base_price: float, tax_amount: float
     if base_price == 0:
         return 0.0
     return round(tax_amount / base_price * 100, 2)
+
+
+def _paise(rupees: float) -> int:
+    """Rupees (already 2dp) to whole paise, rounding half up — via Decimal
+    so float representation error can't shift it by one."""
+    return int((Decimal(str(rupees)) * 100).to_integral_value(rounding=ROUND_HALF_UP))

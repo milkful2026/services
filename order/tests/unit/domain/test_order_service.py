@@ -50,6 +50,30 @@ class TestFreshMaterialization:
         assert confirmed_events[0]["payload"]["orderId"] == order.id
         assert confirmed_events[0]["payload"]["amountPaise"] == order.amount_paise
 
+    def test_order_saves_its_price_breakdown_and_the_api_returns_it(self, service, repo):
+        _materialize(service)
+        order = repo.get_by_subscription_and_date("sub-1", DELIVERY_DATE)
+
+        # Fake quote: base 50 + tax 3 + delivery 2 = 55.
+        assert order.bill == {
+            "itemTotalPaise": 5000,
+            "deliveryFeePaise": 200,
+            "taxPaise": 300,
+            "discountPaise": 0,
+            "grandTotalPaise": 5500,
+            "lines": [],
+        }
+        assert service.get(order.id, "user-1")["bill"] == order.bill
+
+    def test_no_breakdown_when_the_quote_does_not_add_up(self, service, repo, pricing_client):
+        pricing_client.net_payable = 56.0  # parts sum to 55
+
+        _materialize(service)
+
+        order = repo.get_by_subscription_and_date("sub-1", DELIVERY_DATE)
+        assert order.amount_paise == 5600
+        assert order.bill is None
+
     def test_amount_paise_includes_tax_and_delivery_fee(self, service, repo, pricing_client):
         # net_payable=55.0 (base 50 + tax 3 + delivery 2), quantity=2 —
         # regression test: amountPaise must reflect the *quote's*

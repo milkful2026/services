@@ -143,6 +143,10 @@ class Order:
     settled_on: date | None = None
     settled_by_admin_id: str | None = None
     settled_at: datetime | None = None
+    # Price breakdown captured when the order was priced (0007_order_bill.sql);
+    # None for older orders and ones recorded before a price existed.
+    # Shape: see domain/bill.py.
+    bill: dict | None = None
 
     @property
     def is_offline(self) -> bool:
@@ -172,6 +176,19 @@ class Order:
         return []
 
 
+@dataclass(frozen=True)
+class QuoteLine:
+    """One line of Pricing's per-line breakdown (`lines`), in paise."""
+
+    product_id: str
+    quantity: int
+    unit_price_paise: int
+    taxable_paise: int
+    tax_rate_percent: float
+    tax_paise: int
+    total_paise: int
+
+
 @dataclass
 class Quote:
     """Pricing Service's `POST /pricing/quote` response — mirrors
@@ -185,6 +202,8 @@ class Quote:
     monthly_estimate: float | None = None
     discount_amount: float | None = None
     applied_offer_id: str | None = None
+    # Empty when Pricing doesn't send `lines` (an older Pricing build).
+    lines: list[QuoteLine] = field(default_factory=list)
 
 
 @dataclass
