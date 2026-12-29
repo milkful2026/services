@@ -30,6 +30,16 @@ class QuoteLineItem:
     frequency: Frequency
 
 
+@dataclass(frozen=True)
+class ProductPricing:
+    """What pricing needs from Catalog for one product. `tax_rate` is the
+    GST % set per product in the admin portal (Catalog's `taxRate`), or
+    None when it hasn't been set (the service's default rate applies)."""
+
+    price: float
+    tax_rate: float | None = None
+
+
 @dataclass
 class Quote:
     """Cart-level totals across every requested line item. `monthly_estimate`

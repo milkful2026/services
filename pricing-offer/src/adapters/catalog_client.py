@@ -21,6 +21,7 @@ from domain.exceptions import (
     ProductPricingUnknownError,
     ServiceUnavailableError,
 )
+from domain.models import ProductPricing
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +43,11 @@ class HttpCatalogClient:
         self._max_retries = max_retries
         self._backoff_base_seconds = backoff_base_seconds
 
-    def get_price(self, product_id: str, correlation_id: str = "") -> float:
+    def get_product_pricing(self, product_id: str, correlation_id: str = "") -> ProductPricing:
         url = f"{self._base_url}/products/{product_id}"
         headers = {"x-correlation-id": correlation_id}
 
-        def _attempt() -> float:
+        def _attempt() -> ProductPricing:
             try:
                 response = requests.get(url, timeout=self._timeout_seconds, headers=headers)
             except RequestException as exc:
@@ -54,12 +55,14 @@ class HttpCatalogClient:
 
             if response.status_code == 200:
                 try:
-                    return float(response.json()["data"]["price"])
+                    data = response.json()["data"]
+                    price = float(data["price"])
                 except (KeyError, TypeError, ValueError) as exc:
                     raise CatalogIntegrationError(
                         "Catalog Service returned a 200 with no usable price",
                         details={"productId": product_id},
                     ) from exc
+                return ProductPricing(price=price, tax_rate=_tax_rate(data, product_id))
             if response.status_code == 404:
                 raise ProductPricingUnknownError(
                     f"No such product: {product_id}", details={"productId": product_id}
@@ -75,7 +78,7 @@ class HttpCatalogClient:
 
         def _on_attempt_failure(exc: Exception, attempt: int) -> None:
             logger.error(
-                "catalog_client.get_price request failed",
+                "catalog_client.get_product_pricing request failed",
                 extra={
                     "correlationId": correlation_id,
                     "productId": product_id,
@@ -96,3 +99,19 @@ class HttpCatalogClient:
             raise ServiceUnavailableError(
                 "Catalog Service unreachable", details={"cause": str(exc)}
             ) from exc
+
+
+def _tax_rate(data: dict, product_id: str) -> float | None:
+    """Catalog's per-product `taxRate` (set in the admin portal). Absent or
+    null means "not set" -> None, and the default rate applies. A value
+    that isn't a number from 0 to 100 is a Catalog data problem: fail
+    rather than charge a made-up tax."""
+    raw = data.get("taxRate")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not 0 <= raw <= 100:
+        raise CatalogIntegrationError(
+            "Catalog Service returned an invalid taxRate",
+            details={"productId": product_id, "taxRate": raw},
+        )
+    return float(raw)
