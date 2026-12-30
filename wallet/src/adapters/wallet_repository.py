@@ -122,6 +122,26 @@ def create_schema(engine: Engine) -> None:
     metadata.create_all(engine)
 
 
+# Admin Transactions > Wallet: the columns a list can sort by. "createdAt"
+# sorts by id, not created_at: ids rise in insert order (the time order)
+# and are unique, so paging never repeats or skips a row.
+# The other columns break ties on id, the same direction.
+ADMIN_LEDGER_SORT_KEYS = ("createdAt", "type", "amountPaise", "balanceAfterPaise")
+
+
+def _admin_ledger_order(sort_by: str, desc: bool) -> list:
+    columns = {
+        "createdAt": None,
+        "type": ledger_entries_table.c.type,
+        "amountPaise": ledger_entries_table.c.amount_paise,
+        "balanceAfterPaise": ledger_entries_table.c.balance_after_paise,
+    }
+    if sort_by not in columns:
+        raise ValueError(f"unknown sort key {sort_by!r}")
+    keys = [c for c in (columns[sort_by], ledger_entries_table.c.id) if c is not None]
+    return [c.desc() if desc else c.asc() for c in keys]
+
+
 class SqlAlchemyWalletRepository(SqlAlchemyOperationMixin):
     _unavailable_error = ServiceUnavailableError
     _log_prefix = "wallet_repository"
@@ -611,9 +631,12 @@ class SqlAlchemyWalletRepository(SqlAlchemyOperationMixin):
         created_before: datetime | None,
         page: int,
         page_size: int,
+        sort_by: str = "createdAt",
+        sort_desc: bool = True,
     ) -> AdminLedgerPage:
-        """Every customer's ledger entries, newest first, filtered, one page
-        at a time (the admin portal's Transactions > Wallet tab)."""
+        """Every customer's ledger entries, filtered and sorted, one page
+        at a time (the admin portal's Transactions > Wallet tab). Default:
+        newest first. `sort_by` is one of ADMIN_LEDGER_SORT_KEYS."""
         joined = ledger_entries_table.join(
             wallets_table, ledger_entries_table.c.wallet_id == wallets_table.c.id
         )
@@ -635,7 +658,7 @@ class SqlAlchemyWalletRepository(SqlAlchemyOperationMixin):
                     select(ledger_entries_table, wallets_table.c.user_id)
                     .select_from(joined)
                     .where(*conditions)
-                    .order_by(ledger_entries_table.c.id.desc())
+                    .order_by(*_admin_ledger_order(sort_by, sort_desc))
                     .limit(page_size)
                     .offset((page - 1) * page_size)
                 ).fetchall()

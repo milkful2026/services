@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from adapters.wallet_repository import (
+    ADMIN_LEDGER_SORT_KEYS,
     SqlAlchemyWalletRepository,
     decode_cursor,
     encode_cursor,
@@ -212,9 +213,12 @@ class WalletService:
         date_to: date | None,
         page: int,
         page_size: int,
+        sort_by: str = "createdAt",
+        sort_dir: str = "desc",
     ) -> dict:
-        """Every customer's wallet entries, newest first. `date_from` /
-        `date_to` are inclusive IST calendar days."""
+        """Every customer's wallet entries, newest first unless `sort_by` /
+        `sort_dir` say otherwise. `date_from` / `date_to` are inclusive IST
+        calendar days."""
         type_filter = _parse_types(types) if types else None
         if page < 1:
             raise AdminQueryError("page must be >= 1")
@@ -222,6 +226,10 @@ class WalletService:
             raise AdminQueryError(f"pageSize must be between 1 and {_MAX_PAGE}")
         if date_from and date_to and date_from > date_to:
             raise AdminQueryError("from must be on or before to")
+        if sort_by not in ADMIN_LEDGER_SORT_KEYS:
+            raise AdminQueryError(f"sortBy must be one of {', '.join(ADMIN_LEDGER_SORT_KEYS)}")
+        if sort_dir not in ("asc", "desc"):
+            raise AdminQueryError("sortDir must be asc or desc")
         result = self._repo.list_ledger_admin(
             types=type_filter,
             user_id=(user_id or "").strip() or None,
@@ -229,6 +237,8 @@ class WalletService:
             created_before=_ist_midnight(date_to + timedelta(days=1)) if date_to else None,
             page=page,
             page_size=page_size,
+            sort_by=sort_by,
+            sort_desc=sort_dir == "desc",
         )
         return {
             "items": [
