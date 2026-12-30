@@ -82,8 +82,37 @@ def test_pages(client, ledger):
     assert (data["total"], len(data["items"]), data["page"]) == (5, 2, 2)
 
 
+def _refs(client, query):
+    data = client.get(f"/admin/wallet/transactions?types=RECHARGE,ORDER_DEBIT&{query}", headers=_admin())
+    return [i["ref"] for i in data.json()["data"]["items"]]
+
+
+def test_sorts_by_a_column_either_way(client, ledger):
+    assert _refs(client, "sortBy=amountPaise&sortDir=asc") == ["order:o1", "rzp:2", "rzp:1"]
+    assert _refs(client, "sortBy=amountPaise&sortDir=desc") == ["rzp:1", "rzp:2", "order:o1"]
+    assert _refs(client, "sortBy=balanceAfterPaise&sortDir=asc") == ["rzp:2", "order:o1", "rzp:1"]
+    # Type ties break on id, the same direction.
+    assert _refs(client, "sortBy=type&sortDir=asc") == ["order:o1", "rzp:1", "rzp:2"]
+    assert _refs(client, "sortBy=type&sortDir=desc") == ["rzp:2", "rzp:1", "order:o1"]
+    assert _refs(client, "sortBy=createdAt&sortDir=asc") == ["rzp:1", "order:o1", "rzp:2"]
+
+
+def test_sort_applies_before_paging(client, ledger):
+    first = _refs(client, "sortBy=amountPaise&sortDir=asc&page=1&pageSize=2")
+    second = _refs(client, "sortBy=amountPaise&sortDir=asc&page=2&pageSize=2")
+    assert first + second == ["order:o1", "rzp:2", "rzp:1"]
+
+
 @pytest.mark.parametrize(
-    "query", ["types=BOGUS", "page=0", "pageSize=500", "from=2026-12-07&to=2026-12-06"]
+    "query",
+    [
+        "types=BOGUS",
+        "page=0",
+        "pageSize=500",
+        "from=2026-12-07&to=2026-12-06",
+        "sortBy=userId",
+        "sortDir=up",
+    ],
 )
 def test_bad_filters_are_400(client, ledger, query):
     response = client.get(f"/admin/wallet/transactions?{query}", headers=_admin())

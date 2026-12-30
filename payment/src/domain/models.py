@@ -65,3 +65,7 @@ class PaymentEventSummary:
 
     source: str
     received_at: datetime | None
+
+
+# Admin Transactions > Payments: the columns the list can sort by.
+ADMIN_PAYMENT_SORT_KEYS = ("createdAt", "method", "amountPaise", "status")

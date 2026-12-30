@@ -85,8 +85,8 @@ class PaymentRepositoryPort(Protocol):
     def get(self, payment_id: str) -> Payment | None: ...
 
     def list_admin(self, **filters) -> AdminPaymentsPage:
-        """Admin Transactions > Payments: every customer's payments, newest
-        first, filtered and paged."""
+        """Admin Transactions > Payments: every customer's payments,
+        filtered, sorted (default newest first) and paged."""
         ...
 
     def list_event_summaries(self, payment_id: str) -> list[PaymentEventSummary]: ...

@@ -22,11 +22,11 @@ def _admin(pages="orders,transactions"):
     return {"X-Admin-Id": "admin-7", "X-Admin-Roles": "Ops", "X-Admin-Pages": pages}
 
 
-def _payment(engine, pid, user_id, status, created_at, **extra):
+def _payment(engine, pid, user_id, status, created_at, amount_paise=50000, **extra):
     with engine.begin() as conn:
         conn.execute(
             payments_table.insert().values(
-                id=pid, user_id=user_id, purpose="WALLET_RECHARGE", amount_paise=50000,
+                id=pid, user_id=user_id, purpose="WALLET_RECHARGE", amount_paise=amount_paise,
                 currency="INR", status=status, idempotency_key=f"k-{pid}",
                 correlation_id="c", created_at=created_at, updated_at=created_at, **extra,
             )
@@ -85,9 +85,43 @@ def test_detail_has_events_but_never_their_payload_or_the_signature(client, paym
     assert client.get("/admin/payments/pay_x", headers=_admin()).status_code == 404
 
 
+def _ids(client, query):
+    data = client.get(f"/admin/payments?{query}", headers=_admin()).json()["data"]
+    return [p["paymentId"] for p in data["items"]]
+
+
+def test_sorts_by_a_column_either_way(client, payments):
+    assert _ids(client, "sortBy=createdAt&sortDir=asc") == ["pay_1", "pay_2", "pay_3"]
+    # Alphabetical by status code; CONFIRMED < CREATED < FAILED.
+    assert _ids(client, "sortBy=status&sortDir=asc") == ["pay_1", "pay_3", "pay_2"]
+    assert _ids(client, "sortBy=status&sortDir=desc") == ["pay_2", "pay_3", "pay_1"]
+    # No method yet sorts last both ways; ties break on created_at, same direction.
+    assert _ids(client, "sortBy=method&sortDir=asc") == ["pay_1", "pay_2", "pay_3"]
+    assert _ids(client, "sortBy=method&sortDir=desc") == ["pay_1", "pay_3", "pay_2"]
+
+
+def test_sorts_by_amount_across_pages(client, engine):
+    for pid, amount, day in [("pay_a", 20000, 1), ("pay_b", 5000, 2), ("pay_c", 90000, 3)]:
+        _payment(engine, pid, "user-1", "CONFIRMED", datetime(2026, 12, day, 5, tzinfo=UTC),
+                 amount_paise=amount)
+
+    assert _ids(client, "sortBy=amountPaise&sortDir=desc") == ["pay_c", "pay_a", "pay_b"]
+    first = _ids(client, "sortBy=amountPaise&sortDir=asc&pageSize=2")
+    second = _ids(client, "sortBy=amountPaise&sortDir=asc&pageSize=2&page=2")
+    assert first + second == ["pay_b", "pay_a", "pay_c"]
+
+
 @pytest.mark.parametrize(
     "query",
-    ["status=PAID", "purpose=GIFT", "page=0", "pageSize=101", "from=2026-12-07&to=2026-12-06"],
+    [
+        "status=PAID",
+        "purpose=GIFT",
+        "page=0",
+        "pageSize=101",
+        "from=2026-12-07&to=2026-12-06",
+        "sortBy=userId",
+        "sortDir=up",
+    ],
 )
 def test_bad_filters_are_400(client, payments, query):
     response = client.get(f"/admin/payments?{query}", headers=_admin())

@@ -29,6 +29,7 @@ from sqlalchemy.engine import Engine
 
 from domain.exceptions import ServiceUnavailableError
 from domain.models import (
+    ADMIN_PAYMENT_SORT_KEYS,
     AdminPaymentsPage,
     Payment,
     PaymentEventSummary,
@@ -66,6 +67,28 @@ payments_table = Table(
         onupdate=func.now(),
     ),
 )
+
+
+# Admin Transactions > Payments sort (keys: ADMIN_PAYMENT_SORT_KEYS). Ties
+# break on created_at then id, the same direction, so paging never
+# repeats or skips a row. A payment with no method yet sorts last either
+# way (Postgres would otherwise put NULLs first when descending).
+def _admin_payment_order(sort_by: str, desc: bool) -> list:
+    columns = {
+        "createdAt": None,
+        "method": payments_table.c.method,
+        "amountPaise": payments_table.c.amount_paise,
+        "status": payments_table.c.status,
+    }
+    if sort_by not in ADMIN_PAYMENT_SORT_KEYS:
+        raise ValueError(f"unknown sort key {sort_by!r}")
+    tiebreak = (payments_table.c.created_at, payments_table.c.id)
+    keys = [c for c in (columns[sort_by], *tiebreak) if c is not None]
+    order = [c.desc() if desc else c.asc() for c in keys]
+    if sort_by == "method":
+        order[0] = order[0].nulls_last()
+    return order
+
 
 payment_events_table = Table(
     "payment_events",
@@ -362,9 +385,12 @@ class SqlAlchemyPaymentRepository(SqlAlchemyOperationMixin):
         created_before: datetime | None,
         page: int,
         page_size: int,
+        sort_by: str = "createdAt",
+        sort_desc: bool = True,
     ) -> AdminPaymentsPage:
-        """Every customer's payments, newest first, filtered, one page at a
-        time (the admin portal's Transactions > Payments tab)."""
+        """Every customer's payments, filtered and sorted, one page at a
+        time (the admin portal's Transactions > Payments tab). Default:
+        newest first. `sort_by` is one of ADMIN_PAYMENT_SORT_KEYS."""
         conditions = []
         if status:
             conditions.append(payments_table.c.status == status)
@@ -384,7 +410,7 @@ class SqlAlchemyPaymentRepository(SqlAlchemyOperationMixin):
                 rows = conn.execute(
                     select(payments_table)
                     .where(*conditions)
-                    .order_by(payments_table.c.created_at.desc(), payments_table.c.id.desc())
+                    .order_by(*_admin_payment_order(sort_by, sort_desc))
                     .limit(page_size)
                     .offset((page - 1) * page_size)
                 ).fetchall()

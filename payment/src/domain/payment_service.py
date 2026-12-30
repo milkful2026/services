@@ -22,7 +22,7 @@ from domain.exceptions import (
     UnsupportedPurposeError,
 )
 from domain.metrics import MetricsPort
-from domain.models import Payment, PaymentStatus, Purpose
+from domain.models import ADMIN_PAYMENT_SORT_KEYS, Payment, PaymentStatus, Purpose
 
 _IST = timezone(timedelta(hours=5, minutes=30))  # India has no DST
 _MAX_ADMIN_PAGE = 100
@@ -332,9 +332,12 @@ class PaymentService:
         date_to: date | None,
         page: int,
         page_size: int,
+        sort_by: str = "createdAt",
+        sort_dir: str = "desc",
     ) -> dict:
-        """Every customer's payments, newest first. `date_from` / `date_to`
-        are inclusive IST calendar days."""
+        """Every customer's payments, newest first unless `sort_by` /
+        `sort_dir` say otherwise. `date_from` / `date_to` are inclusive IST
+        calendar days."""
         if status is not None and status not in {s.value for s in PaymentStatus}:
             raise AdminQueryError(f"status must be one of {sorted(s.value for s in PaymentStatus)}")
         if purpose is not None and purpose not in {p.value for p in Purpose}:
@@ -345,6 +348,10 @@ class PaymentService:
             raise AdminQueryError(f"pageSize must be between 1 and {_MAX_ADMIN_PAGE}")
         if date_from and date_to and date_from > date_to:
             raise AdminQueryError("from must be on or before to")
+        if sort_by not in ADMIN_PAYMENT_SORT_KEYS:
+            raise AdminQueryError(f"sortBy must be one of {', '.join(ADMIN_PAYMENT_SORT_KEYS)}")
+        if sort_dir not in ("asc", "desc"):
+            raise AdminQueryError("sortDir must be asc or desc")
         result = self._repo.list_admin(
             status=status,
             purpose=purpose,
@@ -353,6 +360,8 @@ class PaymentService:
             created_before=_ist_midnight(date_to + timedelta(days=1)) if date_to else None,
             page=page,
             page_size=page_size,
+            sort_by=sort_by,
+            sort_desc=sort_dir == "desc",
         )
         return {
             "items": [self._admin_view(p) for p in result.items],

@@ -24,6 +24,8 @@ def list_payments(
     dateTo: date | None = Query(default=None, alias="to"),  # noqa: N803
     page: int = Query(default=1),
     pageSize: int = Query(default=20),  # noqa: N803
+    sortBy: str = Query(default="createdAt"),  # noqa: N803
+    sortDir: str = Query(default="desc"),  # noqa: N803
     _admin: dict = Depends(_transactions_page),
     service: PaymentService = Depends(get_payment_service),
 ):
@@ -36,6 +38,8 @@ def list_payments(
             date_to=dateTo,
             page=page,
             page_size=pageSize,
+            sort_by=sortBy,
+            sort_dir=sortDir,
         )
     )
 

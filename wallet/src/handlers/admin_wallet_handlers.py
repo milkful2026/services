@@ -21,6 +21,8 @@ def list_transactions(
     dateTo: date | None = Query(default=None, alias="to"),  # noqa: N803
     page: int = Query(default=1),
     pageSize: int = Query(default=20),  # noqa: N803
+    sortBy: str = Query(default="createdAt"),  # noqa: N803
+    sortDir: str = Query(default="desc"),  # noqa: N803
     _admin: dict = Depends(require_admin_page("transactions")),
     service: WalletService = Depends(get_wallet_service),
 ):
@@ -32,5 +34,7 @@ def list_transactions(
             date_to=dateTo,
             page=page,
             page_size=pageSize,
+            sort_by=sortBy,
+            sort_dir=sortDir,
         )
     )
